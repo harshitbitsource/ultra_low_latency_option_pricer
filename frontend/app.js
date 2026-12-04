@@ -388,9 +388,9 @@
   // computed locally and stays live even before the server responds).
   // ---------------------------------------------------------------------------
   const STRATEGY_TITLES = {
-    long_call: "Long call payoff", long_put: "Long put payoff",
-    short_call: "Short call payoff", short_put: "Short put payoff",
-    straddle: "ATM straddle payoff", collar: "Collar payoff",
+    long_call: "Buy call payoff", long_put: "Buy put payoff",
+    short_call: "Sell call payoff", short_put: "Sell put payoff",
+    straddle: "Buy call + put payoff", collar: "Stock collar payoff",
   };
 
   function buildLegs(strike, strategy) {
@@ -475,7 +475,7 @@
       const gain = m.maxGain === "Unlimited" ? "Unlimited" : `₹${number(Math.abs(num(m.maxGain)))}`;
       const loss = m.maxLoss === "Unlimited" ? "Unlimited" : `₹${number(Math.abs(num(m.maxLoss)))}`;
       const be = breakEvens.length ? breakEvens.map((b) => number(b)).join(" / ") : "—";
-      box.innerHTML = `<span>Max loss <b>${loss}</b></span><span>Break-even <b>${be}</b></span><span>Max gain <b>${gain}</b></span>`;
+      box.innerHTML = `<span>Most you can lose <b>${loss}</b></span><span>Break-even price <b>${be}</b></span><span>Most you can gain <b>${gain}</b></span>`;
     }
   }
 
@@ -508,9 +508,9 @@
     const info = byId("vol-info");
     if (info) {
       info.innerHTML =
-        `<span>Garman–Klass <b>${percent(vsum.gkVol)}</b></span>` +
-        `<span>30d forecast <b>${percent(vsum.forward30d)}</b></span>` +
-        `<span>IV / RV <b>${isNum(vsum.ivVsRealized) ? num(vsum.ivVsRealized).toFixed(2) : "—"}</b></span>`;
+        `<span>Calculated volatility <b>${percent(vsum.gkVol)}</b></span>` +
+        `<span>30-day estimate <b>${percent(vsum.forward30d)}</b></span>` +
+        `<span>Estimated / recent <b>${isNum(vsum.ivVsRealized) ? num(vsum.ivVsRealized).toFixed(2) : "—"}</b></span>`;
     }
   }
 
@@ -544,7 +544,7 @@
       xFormat: (v) => number(v), tipFormat: metric === "price" ? (v) => `₹${number(v)}` : number,
       placeholder: "Adjust inputs to plot sensitivity",
     });
-    setText("greek-chart-caption", `${meta.label} response as the underlying spot changes`);
+    setText("greek-chart-caption", `How ${meta.label} changes as the stock price changes`);
     setText("surface-title", `${meta.label} surface`);
     setText("surface-metric", meta.sym);
     const g = bsGreeks(spot, strike, rate, maturity, vol, type, dividendYield);
