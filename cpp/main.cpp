@@ -20,27 +20,32 @@
     return x >= 0.0 ? cdf : 1.0 - cdf;
 }
 
-[[gnu::always_inline]] inline double black_scholes_call_put(double spot, double strike, double rate, double maturity, double vol, bool is_call) {
+[[gnu::always_inline]] inline double black_scholes_call_put(
+    double spot, double strike, double rate, double maturity, double vol, double dividend_yield, bool is_call
+) {
     const double sqrt_t = std::sqrt(maturity);
-    const double d1 = (std::log(spot / strike) + (rate + 0.5 * vol * vol) * maturity) / (vol * sqrt_t);
+    const double d1 = (std::log(spot / strike) + (rate - dividend_yield + 0.5 * vol * vol) * maturity) / (vol * sqrt_t);
     const double d2 = d1 - vol * sqrt_t;
     const double nd1 = normal_cdf(d1);
     const double nd2 = normal_cdf(d2);
     const double discount = std::exp(-rate * maturity);
-    const double price = spot * nd1 - strike * discount * nd2;
-    return is_call ? price : price - spot + strike * discount;
+    const double dividend_discount = std::exp(-dividend_yield * maturity);
+    const double price = spot * dividend_discount * nd1 - strike * discount * nd2;
+    return is_call ? price : price - spot * dividend_discount + strike * discount;
 }
 
 extern "C" double option_pricer_price(
-    double spot, double strike, double rate, double maturity, double vol, int is_call
+    double spot, double strike, double rate, double maturity, double vol, double dividend_yield, int is_call
 ) {
     if (!std::isfinite(spot) || !std::isfinite(strike) || !std::isfinite(rate) ||
-        !std::isfinite(maturity) || !std::isfinite(vol) || spot <= 0.0 || strike <= 0.0 ||
+        !std::isfinite(maturity) || !std::isfinite(vol) || !std::isfinite(dividend_yield) ||
+        spot <= 0.0 || strike <= 0.0 ||
         maturity <= 0.0 || maturity > 30.0 || vol <= 0.0 || vol > 10.0 ||
-        rate < 0.0 || rate > 1.0 || (is_call != 0 && is_call != 1)) {
+        rate < 0.0 || rate > 1.0 || dividend_yield < 0.0 || dividend_yield > 1.0 ||
+        (is_call != 0 && is_call != 1)) {
         return std::numeric_limits<double>::quiet_NaN();
     }
-    return black_scholes_call_put(spot, strike, rate, maturity, vol, is_call == 1);
+    return black_scholes_call_put(spot, strike, rate, maturity, vol, dividend_yield, is_call == 1);
 }
 
 static double parse_double(const char* name, char** argv, int argc, double default_value) {
@@ -73,16 +78,19 @@ int main(int argc, char** argv) {
     const double rate = parse_double("--rate", argv, argc, 0.05);
     const double maturity = parse_double("--maturity", argv, argc, 1.0);
     const double vol = parse_double("--vol", argv, argc, 0.2);
+    const double dividend_yield = parse_double("--dividend-yield", argv, argc, 0.0);
     const std::string type = parse_string("--type", argv, argc, "call");
     const double requested_iterations = parse_double("--iterations", argv, argc, 100000.0);
 
     if (!std::isfinite(spot) || !std::isfinite(strike) || !std::isfinite(rate) ||
-        !std::isfinite(maturity) || !std::isfinite(vol) || spot <= 0.0 || strike <= 0.0 ||
-        maturity <= 0.0 || maturity > 30.0 || vol <= 0.0 || vol > 10.0 || rate < 0.0 || rate > 1.0 ||
+        !std::isfinite(maturity) || !std::isfinite(vol) || !std::isfinite(dividend_yield) ||
+        spot <= 0.0 || strike <= 0.0 ||
+        maturity <= 0.0 || maturity > 30.0 || vol <= 0.0 || vol > 10.0 ||
+        rate < 0.0 || rate > 1.0 || dividend_yield < 0.0 || dividend_yield > 1.0 ||
         !std::isfinite(requested_iterations) || requested_iterations <= 0.0 || requested_iterations > 1'000'000 ||
         requested_iterations > std::numeric_limits<long long>::max() ||
         std::floor(requested_iterations) != requested_iterations || (type != "call" && type != "put")) {
-        std::cerr << "Invalid inputs: rate must be 0..1, maturity 0..30, volatility 0..10; "
+        std::cerr << "Invalid inputs: rate and dividend yield must be 0..1, maturity 0..30, volatility 0..10; "
                   << "iterations must be an integer in 1..1000000; type must be call or put.\n";
         return EXIT_FAILURE;
     }
@@ -92,10 +100,10 @@ int main(int argc, char** argv) {
     const auto start = std::chrono::high_resolution_clock::now();
     double total = 0.0;
     for (long long i = 0; i < iterations; ++i) {
-        total += black_scholes_call_put(spot, strike, rate, maturity, vol, is_call);
+        total += black_scholes_call_put(spot, strike, rate, maturity, vol, dividend_yield, is_call);
     }
     const auto end = std::chrono::high_resolution_clock::now();
-    const auto price = black_scholes_call_put(spot, strike, rate, maturity, vol, is_call);
+    const auto price = black_scholes_call_put(spot, strike, rate, maturity, vol, dividend_yield, is_call);
     const auto elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
 
     std::cout << "price=" << price << "\n";

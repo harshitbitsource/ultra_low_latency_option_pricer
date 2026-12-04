@@ -25,6 +25,7 @@ from urllib.request import Request as UrlRequest
 from urllib.request import urlopen
 
 import ccxt
+import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -244,6 +245,7 @@ class DashboardRequest(BaseModel):
     spot: float = Field(gt=0)
     strike: float = Field(gt=0)
     rate: float = Field(default=0.05, ge=0, le=1)
+    dividend_yield: float = Field(default=0.0, ge=0, le=1)
     maturity: float = Field(default=1.0, gt=0, le=30)
     vol: float = Field(default=0.2, gt=0, le=10)
     option_type: Literal["call", "put"] = "call"
@@ -255,6 +257,10 @@ class DashboardRequest(BaseModel):
 class AnalyticsRequest(DashboardRequest):
     model: str = "black_scholes"
     strategy: Literal["long_call", "long_put", "short_call", "short_put", "straddle", "collar"] = "long_call"
+
+
+class GreeksSurfaceRequest(DashboardRequest):
+    metric: Literal["price", "delta", "gamma", "vega", "theta", "rho"] = "delta"
 
 
 def _load_url_once(url: str, headers: dict | None = None) -> bytes:
@@ -417,7 +423,7 @@ def _load_native_library() -> ctypes.CDLL:
             price_function = library.option_pricer_price
             price_function.argtypes = [
                 ctypes.c_double, ctypes.c_double, ctypes.c_double,
-                ctypes.c_double, ctypes.c_double, ctypes.c_int,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
             ]
             price_function.restype = ctypes.c_double
             _native_library = library
@@ -425,13 +431,14 @@ def _load_native_library() -> ctypes.CDLL:
 
 
 def native_black_scholes_price(
-    spot: float, strike: float, rate: float, maturity: float, vol: float, option_type: str
+    spot: float, strike: float, rate: float, maturity: float, vol: float, option_type: str,
+    dividend_yield: float = 0.0,
 ) -> float:
     """Price a single option through the in-process native C++ engine."""
     build_pricer()
     library = _load_native_library()
     price_function = library.option_pricer_price
-    price = price_function(spot, strike, rate, maturity, vol, int(option_type == "call"))
+    price = price_function(spot, strike, rate, maturity, vol, dividend_yield, int(option_type == "call"))
     if not math.isfinite(price):
         raise ValueError("Native pricing engine rejected the inputs")
     return price
@@ -460,6 +467,7 @@ def run_pricer(
     vol: float,
     option_type: str,
     iterations: int,
+    dividend_yield: float = 0.0,
 ) -> dict:
     build_pricer()
     result = subprocess.run(
@@ -475,6 +483,8 @@ def run_pricer(
             str(maturity),
             "--vol",
             str(vol),
+            "--dividend-yield",
+            str(dividend_yield),
             "--type",
             option_type,
             "--iterations",
@@ -565,29 +575,42 @@ def black_scholes_price_and_greeks(
     maturity: float,
     vol: float,
     option_type: str,
+    dividend_yield: float = 0.0,
 ) -> dict:
-    if spot <= 0 or strike <= 0 or vol <= 0 or maturity <= 0 or option_type not in {"call", "put"}:
+    if (
+        spot <= 0 or strike <= 0 or vol <= 0 or maturity <= 0
+        or not 0 <= dividend_yield <= 1 or option_type not in {"call", "put"}
+    ):
         raise ValueError("Invalid inputs for Black-Scholes calculation")
 
-    d1 = (math.log(spot / strike) + (rate + 0.5 * vol * vol) * maturity) / (vol * math.sqrt(maturity))
+    d1 = (math.log(spot / strike) + (rate - dividend_yield + 0.5 * vol * vol) * maturity) / (vol * math.sqrt(maturity))
     d2 = d1 - vol * math.sqrt(maturity)
     nd1 = 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
     nd2 = 0.5 * (1 + math.erf(d2 / math.sqrt(2)))
     npd1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi)
 
+    dividend_discount = math.exp(-dividend_yield * maturity)
     if option_type == "call":
-        price = spot * nd1 - strike * math.exp(-rate * maturity) * nd2
-        delta = nd1
-        theta = -((spot * npd1 * vol) / (2 * math.sqrt(maturity))) - rate * strike * math.exp(-rate * maturity) * nd2
+        price = spot * dividend_discount * nd1 - strike * math.exp(-rate * maturity) * nd2
+        delta = dividend_discount * nd1
+        theta = (
+            -((spot * dividend_discount * npd1 * vol) / (2 * math.sqrt(maturity)))
+            - rate * strike * math.exp(-rate * maturity) * nd2
+            + dividend_yield * spot * dividend_discount * nd1
+        )
         rho = strike * maturity * math.exp(-rate * maturity) * nd2
     else:
-        price = strike * math.exp(-rate * maturity) * (1 - nd2) - spot * (1 - nd1)
-        delta = nd1 - 1
-        theta = -((spot * npd1 * vol) / (2 * math.sqrt(maturity))) + rate * strike * math.exp(-rate * maturity) * (1 - nd2)
+        price = strike * math.exp(-rate * maturity) * (1 - nd2) - spot * dividend_discount * (1 - nd1)
+        delta = dividend_discount * (nd1 - 1)
+        theta = (
+            -((spot * dividend_discount * npd1 * vol) / (2 * math.sqrt(maturity)))
+            + rate * strike * math.exp(-rate * maturity) * (1 - nd2)
+            - dividend_yield * spot * dividend_discount * (1 - nd1)
+        )
         rho = -strike * maturity * math.exp(-rate * maturity) * (1 - nd2)
 
-    gamma = npd1 / (spot * vol * math.sqrt(maturity))
-    vega = spot * npd1 * math.sqrt(maturity)
+    gamma = dividend_discount * npd1 / (spot * vol * math.sqrt(maturity))
+    vega = spot * dividend_discount * npd1 * math.sqrt(maturity)
 
     return {
         "price": price,
@@ -766,13 +789,16 @@ def binomial_tree_price(
     vol: float,
     option_type: str,
     steps: int = 60,
+    dividend_yield: float = 0.0,
 ) -> float:
     if steps < 2:
-        return black_scholes_price_and_greeks(spot, strike, rate, maturity, vol, option_type)["price"]
+        return black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, vol, option_type, dividend_yield
+        )["price"]
     dt = maturity / steps
     u = math.exp(vol * math.sqrt(dt))
     d = 1 / u
-    p = (math.exp(rate * dt) - d) / (u - d)
+    p = (math.exp((rate - dividend_yield) * dt) - d) / (u - d)
     p = max(0.0, min(1.0, p))
     prices = [0.0] * (steps + 1)
     for idx in range(steps + 1):
@@ -794,10 +820,10 @@ def binomial_tree_price(
 
 
 def monte_carlo_price(spot: float, strike: float, rate: float, maturity: float, vol: float,
-                      option_type: str, paths: int = 8000) -> float:
+                      option_type: str, paths: int = 8000, dividend_yield: float = 0.0) -> float:
     """Antithetic Monte Carlo estimate; deterministic seed keeps the dashboard stable."""
     rng = random.Random(42)
-    drift = (rate - 0.5 * vol * vol) * maturity
+    drift = (rate - dividend_yield - 0.5 * vol * vol) * maturity
     spread = vol * math.sqrt(maturity)
     total = 0.0
     for _ in range(max(paths // 2, 1)):
@@ -841,7 +867,7 @@ def strategy_legs(strike: float, strategy: str) -> list[dict]:
 
 
 def build_strategy_position(spot: float, strike: float, rate: float, maturity: float,
-                            vol: float, strategy: str) -> dict:
+                            vol: float, strategy: str, dividend_yield: float = 0.0) -> dict:
     """Price all legs and aggregate their Black--Scholes Greeks."""
     totals = {"price": 0.0, "delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0, "rho": 0.0}
     legs = []
@@ -852,7 +878,7 @@ def build_strategy_position(spot: float, strike: float, rate: float, maturity: f
             description = "Long underlying"
         else:
             values = black_scholes_price_and_greeks(
-                spot, leg["strike"], rate, maturity, vol, leg["type"]
+                spot, leg["strike"], rate, maturity, vol, leg["type"], dividend_yield
             )
             description = f"{'Long' if quantity > 0 else 'Short'} {leg['type']}"
         for name in totals:
@@ -910,13 +936,15 @@ def strategy_metrics(position: dict, strike: float, strategy: str) -> dict:
 
 
 def build_strategy_surface(spot: float, strike: float, rate: float, maturity: float,
-                           vol: float, strategy: str) -> list[dict]:
+                           vol: float, strategy: str, dividend_yield: float = 0.0) -> list[dict]:
     rows = []
     expiries = sorted({max(1, int(maturity * 365 * fraction + 0.5)) for fraction in (0.25, 0.5, 0.75, 1.0)})
     for dte in expiries:
         for multiplier in (0.85, 0.925, 1.0, 1.075, 1.15):
             row_strike = strike * multiplier
-            position = build_strategy_position(spot, row_strike, rate, dte / 365, vol, strategy)
+            position = build_strategy_position(
+                spot, row_strike, rate, dte / 365, vol, strategy, dividend_yield
+            )
             rows.append({"strike": round(row_strike, 2), "dte": dte,
                          **{key: round(value, 5) for key, value in position["greeks"].items()}})
     return rows
@@ -929,11 +957,14 @@ def solve_implied_volatility(
     rate: float,
     maturity: float,
     option_type: str,
+    dividend_yield: float = 0.0,
 ) -> float:
     low, high = 0.01, 2.0
     for _ in range(40):
         mid = (low + high) / 2.0
-        value = black_scholes_price_and_greeks(spot, strike, rate, maturity, mid, option_type)["price"]
+        value = black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, mid, option_type, dividend_yield
+        )["price"]
         if value > market_price:
             high = mid
         else:
@@ -949,18 +980,27 @@ def build_dashboard_payload(
     vol: float,
     option_type: str,
     series: list[dict] | None,
+    dividend_yield: float = 0.0,
 ) -> dict:
     analytics_start = time.perf_counter()
-    bs = black_scholes_price_and_greeks(spot, strike, rate, maturity, vol, option_type)
-    bs["price"] = native_black_scholes_price(spot, strike, rate, maturity, vol, option_type)
-    binomial = binomial_tree_price(spot, strike, rate, maturity, vol, option_type)
+    bs = black_scholes_price_and_greeks(
+        spot, strike, rate, maturity, vol, option_type, dividend_yield
+    )
+    bs["price"] = native_black_scholes_price(
+        spot, strike, rate, maturity, vol, option_type, dividend_yield
+    )
+    binomial = binomial_tree_price(
+        spot, strike, rate, maturity, vol, option_type, dividend_yield=dividend_yield
+    )
     # There is no licensed option-chain feed in this deployment.  These values
     # are intentionally model-derived scenario estimates, never market quotes.
     estimated_price = bs["price"] * (1 + 0.04 * (1 - min(abs(spot - strike) / max(spot, 1.0), 0.8)))
-    estimated_iv = solve_implied_volatility(estimated_price, spot, strike, rate, maturity, option_type)
+    estimated_iv = solve_implied_volatility(
+        estimated_price, spot, strike, rate, maturity, option_type, dividend_yield
+    )
     volatility = build_volatility_summary(series, vol)
     monte_carlo_start = time.perf_counter()
-    mc = monte_carlo_price(spot, strike, rate, maturity, vol, option_type)
+    mc = monte_carlo_price(spot, strike, rate, maturity, vol, option_type, dividend_yield=dividend_yield)
     monte_carlo_ms = round((time.perf_counter() - monte_carlo_start) * 1000, 3)
     analytics_ms = round((time.perf_counter() - analytics_start) * 1000, 3)
     return {
@@ -1008,6 +1048,7 @@ def simulate_option_curve(
     vol: float,
     option_type: str,
     steps: int = 41,
+    dividend_yield: float = 0.0,
 ) -> dict:
     low = max(1.0, spot * 0.5)
     high = spot * 1.5
@@ -1015,9 +1056,89 @@ def simulate_option_curve(
     series = []
     for i in range(steps):
         s = low + step * i
-        metrics = black_scholes_price_and_greeks(s, strike, rate, maturity, vol, option_type)
+        metrics = black_scholes_price_and_greeks(
+            s, strike, rate, maturity, vol, option_type, dividend_yield
+        )
         series.append({"spot": round(s, 2), "optionPrice": round(metrics["price"], 4)})
     return {"series": series}
+
+
+def _normal_cdf_array(values: np.ndarray) -> np.ndarray:
+    absolute = np.abs(values)
+    t = 1.0 / (1.0 + 0.2316419 * absolute)
+    polynomial = (((((1.330274429 * t - 1.821255978) * t + 1.781477937) * t - 0.356563782) * t + 0.319381530) * t)
+    positive_cdf = 1.0 - np.exp(-0.5 * absolute * absolute) * polynomial / math.sqrt(2 * math.pi)
+    return np.where(values >= 0, positive_cdf, 1.0 - positive_cdf)
+
+
+def build_greeks_surface(
+    spot: float,
+    strike: float,
+    rate: float,
+    maturity: float,
+    vol: float,
+    option_type: str,
+    metric: str,
+    dividend_yield: float = 0.0,
+) -> dict:
+    """Build a bounded spot-by-expiry Greek surface with NumPy array operations."""
+    if (
+        spot <= 0 or strike <= 0 or rate < 0 or rate > 1
+        or maturity <= 0 or maturity > 30 or vol <= 0 or vol > 10
+        or dividend_yield < 0 or dividend_yield > 1
+        or option_type not in {"call", "put"}
+        or metric not in {"price", "delta", "gamma", "vega", "theta", "rho"}
+    ):
+        raise ValueError("Invalid inputs for Greek surface")
+
+    spots = np.linspace(spot * 0.5, spot * 1.5, 51)
+    dte = np.linspace(max(1.0, maturity * 365 / 36), maturity * 365, 36)
+    spot_grid, dte_grid = np.meshgrid(spots, dte)
+    time_grid = dte_grid / 365
+    sqrt_time = np.sqrt(time_grid)
+    d1 = (
+        np.log(spot_grid / strike) + (rate - dividend_yield + 0.5 * vol**2) * time_grid
+    ) / (vol * sqrt_time)
+    d2 = d1 - vol * sqrt_time
+    pdf_d1 = np.exp(-0.5 * d1**2) / math.sqrt(2 * math.pi)
+    cdf_d1 = _normal_cdf_array(d1)
+    cdf_d2 = _normal_cdf_array(d2)
+    rate_discount = np.exp(-rate * time_grid)
+    dividend_discount = np.exp(-dividend_yield * time_grid)
+
+    if option_type == "call":
+        values = {
+            "price": spot_grid * dividend_discount * cdf_d1 - strike * rate_discount * cdf_d2,
+            "delta": dividend_discount * cdf_d1,
+            "gamma": dividend_discount * pdf_d1 / (spot_grid * vol * sqrt_time),
+            "vega": spot_grid * dividend_discount * pdf_d1 * sqrt_time,
+            "theta": (
+                -spot_grid * dividend_discount * pdf_d1 * vol / (2 * sqrt_time)
+                - rate * strike * rate_discount * cdf_d2
+                + dividend_yield * spot_grid * dividend_discount * cdf_d1
+            ),
+            "rho": strike * time_grid * rate_discount * cdf_d2,
+        }
+    else:
+        values = {
+            "price": strike * rate_discount * (1 - cdf_d2) - spot_grid * dividend_discount * (1 - cdf_d1),
+            "delta": dividend_discount * (cdf_d1 - 1),
+            "gamma": dividend_discount * pdf_d1 / (spot_grid * vol * sqrt_time),
+            "vega": spot_grid * dividend_discount * pdf_d1 * sqrt_time,
+            "theta": (
+                -spot_grid * dividend_discount * pdf_d1 * vol / (2 * sqrt_time)
+                + rate * strike * rate_discount * (1 - cdf_d2)
+                - dividend_yield * spot_grid * dividend_discount * (1 - cdf_d1)
+            ),
+            "rho": -strike * time_grid * rate_discount * (1 - cdf_d2),
+        }
+
+    return {
+        "spot": spots.tolist(),
+        "dte": dte.tolist(),
+        "z": values[metric].tolist(),
+        "metric": metric,
+    }
 
 
 @app.get("/api/greeks")
@@ -1025,15 +1146,36 @@ def api_greeks(
     spot: float = Query(100.0, gt=0.0),
     strike: float = Query(100.0, gt=0.0),
     rate: float = Query(0.05, ge=0.0, le=1.0),
+    dividend_yield: float = Query(0.0, ge=0.0, le=1.0),
     maturity: float = Query(1.0, gt=0.0, le=30.0),
     vol: float = Query(0.2, gt=0.0, le=10.0),
     option_type: str = Query("call", pattern="^(call|put)$", alias="type"),
 ) -> dict:
     try:
-        return black_scholes_price_and_greeks(spot, strike, rate, maturity, vol, option_type)
+        return black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, vol, option_type, dividend_yield
+        )
     except Exception as exc:
         log_event("calculation_failure", endpoint="greeks", error_type=type(exc).__name__)
         raise HTTPException(status_code=400, detail="Invalid pricing inputs") from exc
+
+
+@app.post("/api/greeks/surface")
+def api_greeks_surface(payload: GreeksSurfaceRequest) -> dict:
+    try:
+        return build_greeks_surface(
+            payload.spot,
+            payload.strike,
+            payload.rate,
+            payload.maturity,
+            payload.vol,
+            payload.option_type,
+            payload.metric,
+            payload.dividend_yield,
+        )
+    except Exception as exc:
+        log_event("calculation_failure", endpoint="greeks_surface", error_type=type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Invalid Greek surface inputs") from exc
 
 
 @app.get("/api/simulate")
@@ -1041,13 +1183,16 @@ def api_simulate(
     spot: float = Query(100.0, gt=0.0),
     strike: float = Query(100.0, gt=0.0),
     rate: float = Query(0.05, ge=0.0, le=1.0),
+    dividend_yield: float = Query(0.0, ge=0.0, le=1.0),
     maturity: float = Query(1.0, gt=0.0, le=30.0),
     vol: float = Query(0.2, gt=0.0, le=10.0),
     option_type: str = Query("call", pattern="^(call|put)$", alias="type"),
     steps: int = Query(41, ge=5, le=201),
 ) -> dict:
     try:
-        return simulate_option_curve(spot, strike, rate, maturity, vol, option_type, steps)
+        return simulate_option_curve(
+            spot, strike, rate, maturity, vol, option_type, steps, dividend_yield
+        )
     except Exception as exc:
         log_event("calculation_failure", endpoint="simulate", error_type=type(exc).__name__)
         raise HTTPException(status_code=400, detail="Invalid simulation inputs") from exc
@@ -1198,6 +1343,7 @@ def api_dashboard(payload: DashboardRequest) -> dict:
             payload.vol,
             payload.option_type,
             payload.series,
+            payload.dividend_yield,
         )
     except Exception as exc:
         log_event("calculation_failure", endpoint="dashboard", error_type=type(exc).__name__)
@@ -1210,9 +1356,11 @@ def api_analytics(payload: AnalyticsRequest) -> dict:
     try:
         started = time.perf_counter()
         dashboard = build_dashboard_payload(payload.spot, payload.strike, payload.rate, payload.maturity,
-                                            payload.vol, payload.option_type, payload.series)
+                                            payload.vol, payload.option_type, payload.series,
+                                            payload.dividend_yield)
         position = build_strategy_position(payload.spot, payload.strike, payload.rate,
-                                           payload.maturity, payload.vol, payload.strategy)
+                                           payload.maturity, payload.vol, payload.strategy,
+                                           payload.dividend_yield)
         return {
             **dashboard,
             "greeks": {
@@ -1221,7 +1369,7 @@ def api_analytics(payload: AnalyticsRequest) -> dict:
                 if key != "price"
             },
             "surface": build_strategy_surface(payload.spot, payload.strike, payload.rate, payload.maturity,
-                                              payload.vol, payload.strategy),
+                                              payload.vol, payload.strategy, payload.dividend_yield),
             "payoff": build_strategy_payoff(payload.spot, position, payload.strategy),
             "strategyMetrics": strategy_metrics(position, payload.strike, payload.strategy),
             "strategyLegs": position["legs"],
@@ -1231,6 +1379,7 @@ def api_analytics(payload: AnalyticsRequest) -> dict:
                 "spot": payload.spot,
                 "strike": payload.strike,
                 "rate": payload.rate,
+                "dividendYield": payload.dividend_yield,
                 "maturity": payload.maturity,
                 "vol": payload.vol,
             },
@@ -1246,13 +1395,16 @@ def api_price(
     spot: float = Query(100.0, gt=0.0),
     strike: float = Query(100.0, gt=0.0),
     rate: float = Query(0.05, ge=0.0, le=1.0),
+    dividend_yield: float = Query(0.0, ge=0.0, le=1.0),
     maturity: float = Query(1.0, gt=0.0, le=30.0),
     vol: float = Query(0.2, gt=0.0, le=10.0),
     option_type: str = Query("call", pattern="^(call|put)$", alias="type"),
     iterations: int = Query(100000, ge=1, le=MAX_PRICER_ITERATIONS),
 ) -> dict:
     try:
-        return run_pricer(spot, strike, rate, maturity, vol, option_type, iterations)
+        return run_pricer(
+            spot, strike, rate, maturity, vol, option_type, iterations, dividend_yield
+        )
     except subprocess.CalledProcessError as exc:
         log_event("pricing_engine_failure", error_type=type(exc).__name__)
         raise HTTPException(status_code=503, detail="Pricing engine is temporarily unavailable") from exc

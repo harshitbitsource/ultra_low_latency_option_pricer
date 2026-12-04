@@ -6,7 +6,8 @@ Responsive local option-research dashboard with NSE equity quotes, model compari
 
 - Black–Scholes Greeks, American binomial tree, and antithetic Monte Carlo comparison
 - Native C++ Black–Scholes price calculation through an in-process shared library
-- Strike × DTE Greek sensitivity table and interactive spot/vol/rate inputs
+- NumPy-vectorized Black–Scholes Greeks and an interactive 3D spot × expiry surface
+- Configurable volatility, rate, dividend yield, strike, expiry, and call/put inputs
 - Realized/Garman–Klass volatility summary with IV-versus-realized regime flags
 - Long/short call, long/short put, ATM straddle, and collar expiry P&L diagrams
 - Responsive dark/light layout for laptop, tablet, and mobile
@@ -15,6 +16,7 @@ Responsive local option-research dashboard with NSE equity quotes, model compari
 ## Data note
 
 NSE equity quotes use `nsepython` with a Yahoo fallback. The dashboard explicitly marks market IV as an estimate unless a licensed/live option-chain provider is connected. Do not treat estimated IV or simulated prices as NSE option quotes.
+Selecting an NSE symbol syncs its provider quote to spot and refreshes it every 60 seconds while the dashboard is open. This is periodic provider polling, not a tick-level WebSocket feed; provider latency and exchange access restrictions apply.
 
 ## Install
 
@@ -42,4 +44,5 @@ optionally `PORT`). The Docker image already binds `0.0.0.0` for container use.
 - Underlying price history is supplemental Yahoo Finance data when NSE does not
   provide bars. Historical bars and option prices may be unavailable.
 - Estimated option prices and IV are model scenarios, not live option-chain data.
+- The 3D Greeks surface uses analytic European Black–Scholes formulas with continuous dividend yield; Plotly.js is loaded from its pinned CDN URL.
 - The frontend is a minimal static page served from `frontend/index.html`.

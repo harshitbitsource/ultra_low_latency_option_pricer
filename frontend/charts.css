@@ -18,3 +18,26 @@
 .vol-legend .blue-line {
   border-color: var(--blue);
 }
+
+.surface-card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.surface-status {
+  min-height: 16px;
+  margin: -5px 0 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.surface-plot {
+  width: 100%;
+  min-height: 360px;
+}
+
+@media (max-width: 760px) {
+  .surface-plot {
+    min-height: 320px;
+  }
+}

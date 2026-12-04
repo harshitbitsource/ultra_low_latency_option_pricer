@@ -2,3 +2,4 @@ fastapi==0.141.1
 uvicorn[standard]==0.52.1
 ccxt==4.5.93
 nsepython==2.97
+numpy==2.5.1

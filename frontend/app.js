@@ -27,8 +27,11 @@
   let suggestionRequest;
   let analyticsRequest;
   let quoteRequest;
+  let surfaceRequest;
+  let quoteRefreshTimer;
   let analyticsRevision = 0;
   let quoteRevision = 0;
+  let surfaceRevision = 0;
 
   // ---------------------------------------------------------------------------
   // Black–Scholes pricing + Greeks (client-side, so every chart recomputes from
@@ -46,29 +49,34 @@
 
   // Full analytic price + Greeks for a single European option. Returns null when
   // inputs are degenerate so callers can skip the point instead of drawing NaN.
-  function bsGreeks(spot, strike, rate, maturity, vol, type) {
+  function bsGreeks(spot, strike, rate, maturity, vol, type, dividendYield = 0) {
     if (!(spot > 0 && strike > 0 && vol > 0 && maturity > 0)) return null;
     const sqrtT = Math.sqrt(maturity);
-    const d1 = (Math.log(spot / strike) + (rate + 0.5 * vol * vol) * maturity) / (vol * sqrtT);
+    const d1 = (Math.log(spot / strike) + (rate - dividendYield + 0.5 * vol * vol) * maturity) / (vol * sqrtT);
     const d2 = d1 - vol * sqrtT;
     const disc = Math.exp(-rate * maturity);
+    const divDisc = Math.exp(-dividendYield * maturity);
     const nd1 = normCdf(d1);
     const nd2 = normCdf(d2);
     const pdf = normPdf(d1);
     const call = type !== "put";
-    const price = call ? spot * nd1 - strike * disc * nd2 : strike * disc * (1 - nd2) - spot * (1 - nd1);
-    const delta = call ? nd1 : nd1 - 1;
-    const gamma = pdf / (spot * vol * sqrtT);
-    const vega = spot * pdf * sqrtT;
+    const price = call
+      ? spot * divDisc * nd1 - strike * disc * nd2
+      : strike * disc * (1 - nd2) - spot * divDisc * (1 - nd1);
+    const delta = call ? divDisc * nd1 : divDisc * (nd1 - 1);
+    const gamma = divDisc * pdf / (spot * vol * sqrtT);
+    const vega = spot * divDisc * pdf * sqrtT;
     const theta = call
-      ? -(spot * pdf * vol) / (2 * sqrtT) - rate * strike * disc * nd2
-      : -(spot * pdf * vol) / (2 * sqrtT) + rate * strike * disc * (1 - nd2);
+      ? -(spot * divDisc * pdf * vol) / (2 * sqrtT) - rate * strike * disc * nd2
+        + dividendYield * spot * divDisc * nd1
+      : -(spot * divDisc * pdf * vol) / (2 * sqrtT) + rate * strike * disc * (1 - nd2)
+        - dividendYield * spot * divDisc * (1 - nd1);
     const rho = call ? strike * maturity * disc * nd2 : -strike * maturity * disc * (1 - nd2);
     return { price, delta, gamma, vega, theta, rho };
   }
 
   // Aggregate a metric ("price", "delta", …) across every leg of a position.
-  function positionMetric(legs, metric, spot, refStrike, rate, maturity, vol) {
+  function positionMetric(legs, metric, spot, refStrike, rate, maturity, vol, dividendYield = 0) {
     if (!Array.isArray(legs)) return NaN;
     let total = 0;
     for (const leg of legs) {
@@ -79,7 +87,7 @@
         continue;
       }
       const strike = isNum(leg.strike) ? num(leg.strike) : refStrike;
-      const g = bsGreeks(spot, strike, rate, maturity, vol, leg.type);
+      const g = bsGreeks(spot, strike, rate, maturity, vol, leg.type, dividendYield);
       if (!g || !Number.isFinite(g[metric])) return NaN;
       total += qty * g[metric];
     }
@@ -408,10 +416,11 @@
     const strike = clamp(num(byId("strike").value) || 100, 1, 1e7);
     const vol = clamp(num(byId("vol").value) || 0.25, 0.01, 10);
     const rate = clamp(num(byId("rate").value) || 0, 0, 1);
+    const dividendYield = clamp(num(byId("dividend-yield").value) || 0, 0, 1);
     const maturity = clamp(num(byId("maturity").value) || 1, 0.01, 30);
     const type = byId("type").value === "put" ? "put" : "call";
     const strategy = byId("strategy").value || "long_call";
-    return { spot, strike, vol, rate, maturity, type, strategy };
+    return { spot, strike, vol, rate, dividendYield, maturity, type, strategy };
   }
 
   const setText = (id, value) => { const el = byId(id); if (el) el.textContent = value; };
@@ -430,9 +439,9 @@
   }
 
   function renderPayoffChart(inp) {
-    const { spot, strike, rate, maturity, vol, strategy } = inp;
+    const { spot, strike, rate, dividendYield, maturity, vol, strategy } = inp;
     const legs = buildLegs(strike, strategy);
-    const cost = positionMetric(legs, "price", spot, strike, rate, maturity, vol);
+    const cost = positionMetric(legs, "price", spot, strike, rate, maturity, vol, dividendYield);
     const m = metricsFor(strategy, strike, cost);
     const validBreakEvens = (m.be || []).filter((value) => isNum(value) && num(value) > 0).map(num);
     const lowAnchors = [spot * 0.5, strike * 0.5, ...validBreakEvens.map((value) => value * 0.95)];
@@ -473,7 +482,7 @@
   // ---- Volatility vs price ---------------------------------------------------
   // Position value swept across volatility, with IV and RV reference markers.
   function renderVolPriceChart(inp, data) {
-    const { spot, strike, rate, maturity, vol, strategy } = inp;
+    const { spot, strike, rate, dividendYield, maturity, vol, strategy } = inp;
     const legs = buildLegs(strike, strategy);
     const realizedValue = data?.volatility?.realizedVol;
     const realized = isNum(realizedValue) ? num(realizedValue) : NaN;
@@ -482,7 +491,7 @@
     const points = [];
     for (let i = 0; i <= 80; i += 1) {
       const v = minVol + (i / 80) * (maxVol - minVol);
-      const price = positionMetric(legs, "price", spot, strike, rate, maturity, v);
+      const price = positionMetric(legs, "price", spot, strike, rate, maturity, v, dividendYield);
       if (isNum(price)) points.push({ x: v, y: price });
     }
     const vlines = [{ x: vol, color: "#b28cff", label: "IV", dash: [4, 4] }];
@@ -513,13 +522,13 @@
   };
 
   function renderGreekChart(inp) {
-    const { spot, strike, rate, maturity, vol, type } = inp;
+    const { spot, strike, rate, dividendYield, maturity, vol, type } = inp;
     const metric = GREEK_META[greek] ? greek : "delta";
     const lo = Math.max(1, spot * 0.5), hi = spot * 1.5;
     const points = [];
     for (let i = 0; i <= 80; i += 1) {
       const s = lo + (i / 80) * (hi - lo);
-      const g = bsGreeks(s, strike, rate, maturity, vol, type);
+      const g = bsGreeks(s, strike, rate, maturity, vol, type, dividendYield);
       if (g && isNum(g[metric])) points.push({ x: s, y: g[metric] });
     }
     const meta = GREEK_META[metric];
@@ -538,7 +547,7 @@
     setText("greek-chart-caption", `${meta.label} response as the underlying spot changes`);
     setText("surface-title", `${meta.label} surface`);
     setText("surface-metric", meta.sym);
-    const g = bsGreeks(spot, strike, rate, maturity, vol, type);
+    const g = bsGreeks(spot, strike, rate, maturity, vol, type, dividendYield);
     const cards = byId("greek-cards");
     if (cards && g) {
       cards.innerHTML = ["delta", "gamma", "vega", "theta", "rho"].map((k) =>
@@ -546,35 +555,66 @@
     }
   }
 
-  // ---- Greeks surface table --------------------------------------------------
-  function renderSurface(inp) {
-    const tbody = document.querySelector("#surface tbody");
-    if (!tbody) return;
-    const expiries = [...new Set([0.25, 0.5, 0.75, 1].map((fraction) =>
-      Math.max(1, Math.round(inp.maturity * 365 * fraction))))];
-    const rows = expiries.flatMap((dte) =>
-      [0.85, 0.925, 1, 1.075, 1.15].map((multiplier) => {
-        const rowStrike = inp.strike * multiplier;
-        const legs = buildLegs(rowStrike, inp.strategy);
-        const maturity = dte / 365;
-        return {
-          dte,
-          strike: round4(rowStrike),
-          price: positionMetric(legs, "price", inp.spot, rowStrike, inp.rate, maturity, inp.vol),
-          delta: positionMetric(legs, "delta", inp.spot, rowStrike, inp.rate, maturity, inp.vol),
-          gamma: positionMetric(legs, "gamma", inp.spot, rowStrike, inp.rate, maturity, inp.vol),
-          vega: positionMetric(legs, "vega", inp.spot, rowStrike, inp.rate, maturity, inp.vol),
-        };
-      }),
-    );
-    const metric = GREEK_META[greek] ? greek : "delta";
-    const maxAbs = Math.max(1e-9, ...rows.map((r) => Math.abs(num(r[metric])) || 0));
-    tbody.innerHTML = rows.map((r) => {
-      const heat = clamp(Math.abs(num(r[metric])) / maxAbs, 0, 1);
-      return `<tr><td>${escapeHtml(r.dte)}d</td><td>${number(r.strike)}</td>` +
-        `<td style="--v:${heat.toFixed(3)}">${number(r[metric])}</td>` +
-        `<td>${number(r.gamma)}</td><td>${number(r.vega)}</td></tr>`;
-    }).join("") || `<tr><td colspan="5" style="color:var(--muted)">Run analysis to build the surface</td></tr>`;
+  // ---- Vectorized, interactive 3D Greeks surface ----------------------------
+  async function renderSurface(inp) {
+    const plot = byId("surface");
+    if (!plot) return;
+    const revision = (surfaceRevision += 1);
+    if (surfaceRequest) surfaceRequest.abort();
+    surfaceRequest = new AbortController();
+    setText("surface-status", "Calculating 1,836 points from current inputs…");
+    if (!window.Plotly) {
+      setText("surface-status", "3D plot library unavailable. Check your connection and reload.");
+      return;
+    }
+    try {
+      const data = await fetchJSON("/api/greeks/surface", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          spot: inp.spot, strike: inp.strike, rate: inp.rate, dividend_yield: inp.dividendYield,
+          maturity: inp.maturity, vol: inp.vol, option_type: inp.type, metric: greek,
+        }),
+        signal: surfaceRequest.signal,
+      });
+      if (revision !== surfaceRevision) return;
+      const meta = GREEK_META[data.metric];
+      await window.Plotly.react(plot, [{
+        type: "surface",
+        x: data.spot,
+        y: data.dte,
+        z: data.z,
+        colorscale: "Viridis",
+        colorbar: { title: { text: meta.sym } },
+        hovertemplate: "Spot: ₹%{x:.2f}<br>DTE: %{y:.0f} days<br>" +
+          `${meta.label}: %{z:.5f}<extra></extra>`,
+        contours: { z: { show: true, usecolormap: true, project: { z: true } } },
+      }], {
+        autosize: true,
+        margin: { l: 0, r: 0, t: 12, b: 0 },
+        paper_bgcolor: "rgba(0,0,0,0)",
+        font: { color: document.body.classList.contains("light") ? "#34445c" : "#c2d0e2" },
+        scene: {
+          xaxis: { title: "Underlying spot (₹)", gridcolor: "#34455d" },
+          yaxis: { title: "Days to expiry", gridcolor: "#34455d" },
+          zaxis: { title: meta.label, gridcolor: "#34455d" },
+          bgcolor: "rgba(0,0,0,0)",
+          camera: { projection: { type: "perspective" } },
+        },
+        uirevision: "greeks-surface",
+      }, {
+        responsive: true,
+        displaylogo: false,
+        scrollZoom: true,
+        modeBarButtonsToRemove: ["lasso3d", "select3d"],
+      });
+      if (revision === surfaceRevision) {
+        setText("surface-status", `${meta.label} · ${inp.type} · updated from current inputs · drag to rotate, scroll to zoom`);
+      }
+    } catch (err) {
+      if (err.name === "AbortError" || revision !== surfaceRevision) return;
+      setText("surface-status", "Could not update the Greeks surface. The rest of the dashboard remains available.");
+    }
   }
 
   // ---- Underlying quote chart ------------------------------------------------
@@ -602,7 +642,6 @@
     renderPayoffChart(inp);
     renderVolPriceChart(inp, data);
     renderGreekChart(inp);
-    renderSurface(inp);
   }
 
   // ---------------------------------------------------------------------------
@@ -648,8 +687,8 @@
     const legs = buildLegs(inp.strike, inp.strategy);
     const shockedSpot = inp.spot * (1 + spotShock);
     const shockedVol = clamp(inp.vol * (1 + ivShock), 0.001, 10);
-    const base = positionMetric(legs, "price", inp.spot, inp.strike, inp.rate, inp.maturity, inp.vol);
-    const shocked = positionMetric(legs, "price", shockedSpot, inp.strike, inp.rate, inp.maturity, shockedVol);
+    const base = positionMetric(legs, "price", inp.spot, inp.strike, inp.rate, inp.maturity, inp.vol, inp.dividendYield);
+    const shocked = positionMetric(legs, "price", shockedSpot, inp.strike, inp.rate, inp.maturity, shockedVol, inp.dividendYield);
     const pnl = shocked - base;
     const el = byId("scenario-pnl");
     if (el) {
@@ -657,7 +696,7 @@
       el.classList.toggle("gain", isNum(pnl) && pnl >= 0);
       el.classList.toggle("loss", isNum(pnl) && pnl < 0);
     }
-    const vega = positionMetric(legs, "vega", inp.spot, inp.strike, inp.rate, inp.maturity, inp.vol);
+    const vega = positionMetric(legs, "vega", inp.spot, inp.strike, inp.rate, inp.maturity, inp.vol, inp.dividendYield);
     setText("vega-limit", isNum(vega) ? number(vega) : "—");
   }
 
@@ -677,6 +716,7 @@
     // Draw immediately from local math — the UI is never blocked on the server.
     result = null;
     renderCharts(inp, null);
+    renderSurface(inp);
     updateScenario();
     if (analyticsRequest) analyticsRequest.abort();
     analyticsRequest = new AbortController();
@@ -695,7 +735,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           spot: inp.spot, strike: inp.strike, rate: inp.rate, maturity: inp.maturity,
-          vol: inp.vol, option_type: inp.type, strategy: inp.strategy,
+          vol: inp.vol, dividend_yield: inp.dividendYield, option_type: inp.type, strategy: inp.strategy,
           series: Array.isArray(quoteSeries) ? quoteSeries.slice(-260) : null,
         }),
         signal: analyticsRequest.signal,
@@ -715,6 +755,11 @@
   async function loadQuote() {
     const symbol = (byId("symbol").value || "").trim().toUpperCase();
     if (!symbol) return;
+    if (!quoteRefreshTimer) {
+      quoteRefreshTimer = window.setInterval(() => {
+        if (!document.hidden && byId("symbol").value.trim()) loadQuote();
+      }, 60_000);
+    }
     if (quoteRequest) quoteRequest.abort();
     quoteRequest = new AbortController();
     const revision = (quoteRevision += 1);
@@ -752,8 +797,8 @@
         `<span>Low <b>${number(q.lowPrice)}</b></span>`;
       const historyAvailable = quoteSeries.length > 0;
       if (status) status.innerHTML = historyAvailable
-        ? "<i></i> Provider quote + history"
-        : "<i></i> Quote · history unavailable";
+        ? "<i></i> Quote + bars · refreshes every 60s"
+        : "<i></i> Quote · refreshes every 60s";
       setText("quote-source", historyAvailable
         ? `${q.symbol || symbol} · ${quoteSeries.length} historical bars · ${q.historySource || q.source || "provider"}`
         : q.historyMessage || "Quote loaded, but no historical bars are available.");
@@ -795,7 +840,7 @@
   // Event wiring
   // ---------------------------------------------------------------------------
   function bindEvents() {
-    ["spot", "strike", "vol", "rate", "maturity"].forEach((id) => {
+    ["spot", "strike", "vol", "rate", "dividend-yield", "maturity"].forEach((id) => {
       const el = byId(id);
       if (el) el.addEventListener("input", scheduleAnalysis);
     });
@@ -826,7 +871,7 @@
 
     const reset = byId("reset-btn");
     if (reset) reset.addEventListener("click", () => {
-      const d = { spot: 100, strike: 100, vol: 0.25, rate: 0.05, maturity: 1 };
+      const d = { spot: 100, strike: 100, vol: 0.25, rate: 0.05, "dividend-yield": 0, maturity: 1 };
       Object.entries(d).forEach(([k, v]) => { byId(k).value = v; });
       byId("type").value = "call";
       runAnalysis();
@@ -854,7 +899,7 @@
       if (suggestBox && !evt.target.closest(".symbol-search")) suggestBox.innerHTML = "";
     });
 
-    // Greeks segmented control (Delta / Gamma / Vega / Theta / Price)
+    // Greeks segmented control
     document.querySelectorAll(".segmented button").forEach((btn) => btn.addEventListener("click", () => {
       document.querySelectorAll(".segmented button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -875,6 +920,17 @@
       const light = document.body.classList.toggle("light");
       theme.innerHTML = light ? "◑ <span>Dark mode</span>" : "◐ <span>Light mode</span>";
       document.querySelectorAll("canvas").forEach((c) => repaint(c));
+      const surface = byId("surface");
+      if (surface && window.Plotly) {
+        const color = light ? "#34445c" : "#c2d0e2";
+        const gridColor = light ? "#c6d1df" : "#34455d";
+        window.Plotly.relayout(surface, {
+          "font.color": color,
+          "scene.xaxis.gridcolor": gridColor,
+          "scene.yaxis.gridcolor": gridColor,
+          "scene.zaxis.gridcolor": gridColor,
+        });
+      }
     });
     const menu = byId("menu-btn");
     if (menu) menu.addEventListener("click", () => byId("sidebar").classList.toggle("open"));
@@ -895,7 +951,7 @@
     const r = result || {};
     const lines = [
       "QuantSight analytics summary",
-      `Spot ${inp.spot} · Strike ${inp.strike} · Vol ${percent(inp.vol)} · Rate ${percent(inp.rate)} · Expiry ${inp.maturity}y · ${inp.type}`,
+      `Spot ${inp.spot} · Strike ${inp.strike} · Vol ${percent(inp.vol)} · Rate ${percent(inp.rate)} · Dividend ${percent(inp.dividendYield)} · Expiry ${inp.maturity}y · ${inp.type}`,
       `Black–Scholes ${money(r.models?.blackScholes)} · Binomial ${money(r.models?.binomialAmerican)} · Monte Carlo ${money(r.models?.monteCarloAntithetic)}`,
       `Estimated IV ${percent(r.impliedVol?.estimatedIv)} · Realized vol ${percent(r.volatility?.realizedVol)}`,
       `Strategy ${inp.strategy}`,
@@ -911,6 +967,8 @@
   // ---------------------------------------------------------------------------
   function init() {
     bindEvents();
+    const providerStatus = document.querySelector(".market-open");
+    if (providerStatus) providerStatus.textContent = "Provider quote · 60s after selection";
     setText("strategy-title", STRATEGY_TITLES[byId("strategy").value] || "Strategy payoff");
     renderQuoteChart();
     runAnalysis();

@@ -1,3 +1,4 @@
+import math
 import unittest
 from unittest.mock import patch
 
@@ -6,11 +7,14 @@ from pydantic import ValidationError
 from app import (
     MAX_PRICER_ITERATIONS,
     AnalyticsRequest,
+    GreeksSurfaceRequest,
     SingleFlightTTLCache,
     api_analytics,
+    api_greeks_surface,
     api_stock,
     black_scholes_price_and_greeks,
     build_dashboard_payload,
+    build_greeks_surface,
     build_strategy_payoff,
     build_strategy_position,
     build_strategy_surface,
@@ -57,6 +61,56 @@ class TestDashboardHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             black_scholes_price_and_greeks(100.0, 100.0, 0.05, 1.0, 0.2, "invalid")
 
+    def test_dividend_yield_is_applied_to_prices_and_greeks(self):
+        spot, strike, rate, dividend_yield, maturity, vol = 100.0, 100.0, 0.05, 0.03, 1.0, 0.2
+        call = black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, vol, "call", dividend_yield
+        )
+        put = black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, vol, "put", dividend_yield
+        )
+        self.assertAlmostEqual(
+            call["price"] - put["price"],
+            spot * math.exp(-dividend_yield * maturity) - strike * math.exp(-rate * maturity),
+            places=8,
+        )
+        self.assertLess(call["delta"], black_scholes_price_and_greeks(
+            spot, strike, rate, maturity, vol, "call"
+        )["delta"])
+        self.assertAlmostEqual(
+            native_black_scholes_price(spot, strike, rate, maturity, vol, "call", dividend_yield),
+            call["price"],
+            places=5,
+        )
+
+    def test_vectorized_surface_matches_analytic_greeks_for_each_metric(self):
+        spot, strike, rate, maturity, vol, dividend_yield = 100.0, 100.0, 0.05, 1.0, 0.2, 0.03
+        for option_type in ("call", "put"):
+            analytic = black_scholes_price_and_greeks(
+                spot, strike, rate, maturity, vol, option_type, dividend_yield,
+            )
+            for metric in ("price", "delta", "gamma", "vega", "theta", "rho"):
+                with self.subTest(option_type=option_type, metric=metric):
+                    surface = build_greeks_surface(
+                        spot, strike, rate, maturity, vol, option_type, metric, dividend_yield
+                    )
+                    self.assertEqual(len(surface["spot"]), 51)
+                    self.assertEqual(len(surface["dte"]), 36)
+                    self.assertEqual(len(surface["z"]), 36)
+                    self.assertTrue(all(len(row) == 51 for row in surface["z"]))
+                    self.assertAlmostEqual(surface["z"][-1][25], analytic[metric], places=5)
+
+    def test_greek_surface_api_validates_inputs_and_returns_requested_metric(self):
+        payload = GreeksSurfaceRequest(
+            spot=100, strike=105, rate=0.05, dividend_yield=0.02,
+            maturity=0.5, vol=0.3, option_type="put", metric="vega",
+        )
+        surface = api_greeks_surface(payload)
+        self.assertEqual(surface["metric"], "vega")
+        self.assertGreater(surface["z"][-1][25], 0)
+        with self.assertRaises(ValidationError):
+            GreeksSurfaceRequest(spot=100, strike=100, dividend_yield=1.1)
+
     def test_analytics_request_rejects_invalid_strategy_and_inputs(self):
         with self.assertRaises(ValidationError):
             AnalyticsRequest(spot=0, strike=100, strategy="long_call")
@@ -92,12 +146,14 @@ class TestDashboardHelpers(unittest.TestCase):
         for strategy in ("long_call", "long_put", "short_call", "short_put", "straddle", "collar"):
             with self.subTest(strategy=strategy):
                 response = api_analytics(AnalyticsRequest(
-                    spot=100, strike=100, rate=0.05, maturity=1, vol=0.25, strategy=strategy,
+                    spot=100, strike=100, rate=0.05, dividend_yield=0.02,
+                    maturity=1, vol=0.25, strategy=strategy,
                 ))
                 self.assertEqual(len(response["payoff"]), 41)
                 self.assertTrue(response["strategyLegs"])
                 self.assertIn("positionCost", response)
                 self.assertEqual(response["pricingInputs"]["spot"], 100)
+                self.assertEqual(response["pricingInputs"]["dividendYield"], 0.02)
                 self.assertTrue(all("kind" in leg and "quantity" in leg for leg in response["strategyLegs"]))
 
     def test_strategy_metrics_match_expiry_payoff_at_boundaries(self):
@@ -108,7 +164,7 @@ class TestDashboardHelpers(unittest.TestCase):
         self.assertAlmostEqual(max(point["pnl"] for point in payoff), metrics["maxGain"], places=3)
 
     def test_request_bounds_reject_extreme_model_inputs(self):
-        for values in ({"rate": 1.1}, {"maturity": 31}, {"vol": 10.1}):
+        for values in ({"rate": 1.1}, {"dividend_yield": 1.1}, {"maturity": 31}, {"vol": 10.1}):
             with self.subTest(values=values):
                 with self.assertRaises(ValidationError):
                     AnalyticsRequest(spot=100, strike=100, **values)
