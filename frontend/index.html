@@ -1,17 +1,170 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QuantSight — Options Analytics</title><link rel="stylesheet" href="styles.css?v=6"><link rel="stylesheet" href="charts.css?v=2"></head>
-<body><style>.symbol-search{position:relative}.suggestions{position:absolute;top:43px;left:0;right:88px;z-index:4;background:#0d1a2c;border:1px solid #31527d;border-radius:8px;overflow:hidden;box-shadow:0 14px 28px #020812}.suggestions:empty{display:none}.suggestions button{display:flex;width:100%;gap:10px;padding:9px 11px;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);text-align:left;cursor:pointer}.suggestions button:hover{background:#172941}.suggestions button b{min-width:88px}.suggestions button span,.suggestions p{color:var(--muted);font-size:11px;margin:0}.suggestions p{padding:10px}</style><div class="app-shell">
-<aside class="sidebar" id="sidebar"><a class="brand" href="#overview"><span class="brand-mark">Q</span><span>QUANT<span>SIGHT</span><small>OPTIONS ANALYTICS</small></span></a><nav><a class="active" href="#overview">⌘ <span>Overview</span></a><a href="#market">◈ <span>Market data</span></a><a href="#pricing">◌ <span>Pricing lab</span></a><a href="#greeks">⌁ <span>Greeks surface</span></a><a href="#strategy">◫ <span>Strategy builder</span></a><a href="#risk">△ <span>Risk & scenarios</span></a></nav><div class="sidebar-bottom"><button id="theme-btn">◐ <span>Light mode</span></button><p>v1.1 · Research workspace</p></div></aside>
-<main class="content"><header class="topbar"><button id="menu-btn" class="icon-btn">☰</button><div class="crumb">Workspace <b>/</b> <span>NSE options</span></div><div class="top-actions"><span class="market-open"><i></i> Provider data on demand</span><button class="outline" id="refresh-btn">↻ Refresh</button><button class="primary small" id="run-top">▶ Run pricing</button></div></header>
-<section id="overview" class="welcome"><div><p class="eyebrow">OPTIONS RESEARCH</p><h1>See the risk behind every option.</h1><p>Compare models, map Greek exposure, and test a strategy before you trade.</p></div><div class="welcome-actions"><button class="primary" id="run-hero">Run full analysis <span>→</span></button><button class="outline" id="copy-btn">▣ Copy summary</button></div></section>
-<section class="metric-grid" id="metrics"><article><span class="metric-icon blue">◉</span><div><small>THEORETICAL PRICE</small><strong id="m-price">—</strong><em>Black–Scholes · native C++</em></div></article><article><span class="metric-icon purple">⌁</span><div><small>MODEL-ESTIMATED IV*</small><strong id="m-iv">—</strong><em id="m-signal">Awaiting analysis</em></div></article><article><span class="metric-icon green">↗</span><div><small>REALIZED VOL</small><strong id="m-rv">—</strong><em>Unavailable until enough bars load</em></div></article><article><span class="metric-icon orange">ϟ</span><div><small>SERVER COMPUTE</small><strong id="m-latency">—</strong><em>In-process API timing · excludes network</em></div></article></section>
-<section id="market" class="dashboard-grid"><article class="card quote-card"><div class="card-head"><div><p class="eyebrow">UNDERLYING PROVIDER DATA</p><h2>Underlying quote</h2></div><span class="live-tag" id="quote-status"><i></i> Fetch a quote</span></div><div class="symbol-search"><div class="symbol-bar"><input id="symbol" autocomplete="off" placeholder="Search every NSE stock: RIL, BEL, TCS…"><button id="quote-btn">Fetch quote</button></div><div id="symbol-suggestions" class="suggestions" role="listbox"></div></div><div class="quote-price"><div><small id="quote-symbol">NSE EQUITY</small><strong id="quote-last">—</strong><span id="quote-change">Search an NSE symbol to sync spot price</span></div><div class="quote-mini" id="quote-stats"><span>Open <b>—</b></span><span>High <b>—</b></span><span>Low <b>—</b></span></div></div><canvas id="quote-chart" height="210"></canvas><p class="chart-foot" id="quote-source">No provider quote loaded.</p></article>
-<article class="card vol-card"><div class="card-head"><div><p class="eyebrow">VOLATILITY INTELLIGENCE</p><h2>Position value vs volatility</h2></div><span class="pill" id="vol-regime">—</span></div><canvas id="vol-chart" height="210" aria-label="Position value across volatility"></canvas><div class="vol-legend"><span><i class="line blue-line"></i> Position value</span><span><i class="marker purple-marker"></i> Current IV</span><span><i class="marker green-marker"></i> Realized vol</span></div><div class="vol-info" id="vol-info"><span>Garman–Klass <b>—</b></span><span>30d forecast <b>—</b></span><span>IV / RV <b>—</b></span></div></article></section>
-<section id="pricing" class="section-heading"><div><p class="eyebrow">PRICING LAB</p><h2>Set assumptions and compare models</h2></div><button class="outline" id="reset-btn">↺ Reset inputs</button></section>
-<section class="pricing-layout"><article class="card inputs-card"><div class="tabs"><button class="tab active">Option inputs</button><button class="tab">Market assumptions</button></div><div class="form-grid"><label>Spot price<input id="spot" type="number" value="100" min="1" step="1"></label><label>Strike price<input id="strike" type="number" value="100" min="1" step="1"></label><label>Implied volatility<input id="vol" type="number" value="0.25" min=".01" max="10" step=".01"></label><label>Risk-free rate<input id="rate" type="number" value=".05" min="0" max="1" step=".01"></label><label>Dividend yield<input id="dividend-yield" type="number" value="0" min="0" max="1" step=".001"></label><label>Expiry (years)<input id="maturity" type="number" value="1" min=".01" max="30" step=".05"></label><label>Option type<select id="type"><option value="call">Call</option><option value="put">Put</option></select></label></div><div class="quick"><span>Quick scenarios</span><button data-scenario="conservative">Conservative</button><button data-scenario="base">Base</button><button data-scenario="aggressive">Aggressive</button></div><button class="primary full" id="run-btn">▶ Run analytics <kbd>Alt P</kbd></button></article><article class="card models-card"><div class="card-head"><div><p class="eyebrow">MODEL COMPARISON</p><h2>Fair-value estimates</h2></div><span class="muted" id="request-time">—</span></div><div id="models" class="model-list"><div class="model-row featured"><span class="model-dot blue"></span><div><b>Black–Scholes</b><small>European benchmark</small></div><strong>—</strong></div><div class="model-row"><span class="model-dot purple"></span><div><b>Binomial tree</b><small>American exercise</small></div><strong>—</strong></div><div class="model-row"><span class="model-dot green"></span><div><b>Monte Carlo</b><small>Antithetic variates</small></div><strong>—</strong></div></div><div class="model-note" id="model-note">Run analysis to calculate model divergence.</div></article></section>
-<section id="greeks" class="section-heading"><div><p class="eyebrow">GREEKS & SENSITIVITIES</p><h2>Track risk across spot and expiry</h2></div><div class="segmented"><button class="active">Delta</button><button>Gamma</button><button>Vega</button><button>Theta</button><button>Rho</button><button>Price</button></div></section>
-<section class="greek-layout"><article class="card"><div class="greek-cards" id="greek-cards"></div><canvas id="greek-chart" height="230" aria-label="Selected option Greek or price sensitivity across underlying spot"></canvas><p class="chart-foot" id="greek-chart-caption">Delta response as the underlying spot changes</p></article><article class="card surface-card"><div class="card-head"><div><h2 id="surface-title">Delta surface</h2><p class="muted">Spot × days to expiry · fixed strike</p></div><span class="scale">Lower <i></i> Higher</span></div><div id="surface-status" class="surface-status" role="status" aria-live="polite">Waiting for pricing inputs…</div><div id="surface" class="surface-plot" role="img" aria-label="Interactive 3D option Greeks surface"></div></article></section>
-<section id="strategy" class="section-heading"><div><p class="eyebrow">STRATEGY BUILDER</p><h2>Position payoff and scenario P&amp;L</h2></div><select id="strategy"><option value="long_call">Long call</option><option value="long_put">Long put</option><option value="short_call">Short call</option><option value="short_put">Short put</option><option value="straddle">ATM straddle</option><option value="collar">Collar</option></select></section>
-<section class="strategy-layout"><article class="card payoff-card"><div class="card-head"><div><h2 id="strategy-title">Long call payoff</h2><p class="muted">At expiry · premium included</p></div><span class="pill neutral">EXPIRY P&amp;L</span></div><canvas id="payoff-chart" height="255"></canvas><div class="payoff-metrics" id="payoff-metrics"><span>Max loss <b>—</b></span><span>Break-even <b>—</b></span><span>Max gain <b>Unlimited</b></span></div></article><article id="risk" class="card scenario-card"><div class="card-head"><div><p class="eyebrow">RISK DASHBOARD</p><h2>Shock analysis</h2></div></div><div class="shock"><span>Spot move</span><input id="spot-shock" type="range" min="-20" max="20" value="0"><b id="spot-shock-value">0%</b></div><div class="shock"><span>IV move</span><input id="iv-shock" type="range" min="-20" max="20" value="0"><b id="iv-shock-value">0%</b></div><div class="scenario-result"><small>ESTIMATED P&amp;L</small><strong id="scenario-pnl">—</strong><p>Repriced at the selected spot and implied volatility.</p></div><div class="limits"><span>Delta limit <b>Within limit</b></span><span>Vega exposure <b id="vega-limit">—</b></span></div></article></section>
-<footer>QuantSight research dashboard · * Estimated values are never presented as live NSE option-chain quotes.</footer></main></div>
-<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" crossorigin="anonymous"></script><script src="app.js?v=16"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Option Pricer</title>
+  <link rel="stylesheet" href="styles.css?v=7">
+  <link rel="stylesheet" href="charts.css?v=3">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="#overview" aria-label="Option Pricer home">
+      <span class="brand-mark">OP</span>
+      <span><strong>Option Pricer</strong><small>Simple options analysis</small></span>
+    </a>
+    <nav aria-label="Page sections">
+      <a class="active" href="#overview"><span class="nav-icon">⌂</span><span>Overview</span></a>
+      <a href="#market"><span class="nav-icon">₹</span><span>Market</span></a>
+      <a href="#pricing"><span class="nav-icon">≈</span><span>Price option</span></a>
+      <a href="#greeks"><span class="nav-icon">Δ</span><span>Risk measures</span></a>
+      <a href="#strategy"><span class="nav-icon">M</span><span>Strategies</span></a>
+      <a href="#risk"><span class="nav-icon">!</span><span>Test risk</span></a>
+    </nav>
+    <div class="sidebar-bottom">
+      <button id="theme-btn" type="button"><span>◐</span><span>Light mode</span></button>
+      <p>Option Pricer · v1.1</p>
+    </div>
+  </aside>
+
+  <main class="content">
+    <header class="topbar">
+      <button id="menu-btn" class="icon-btn" type="button" aria-label="Open menu">☰</button>
+      <div class="crumb"><span>Analysis workspace</span><b>/</b><strong>NSE options</strong></div>
+      <div class="top-actions">
+        <span class="market-open"><i></i> Market data on demand</span>
+        <button class="outline" id="refresh-btn" type="button">Refresh data</button>
+        <button class="primary small" id="run-top" type="button">Run analysis</button>
+      </div>
+    </header>
+
+    <section id="overview" class="welcome">
+      <div>
+        <p class="eyebrow">OPTIONS ANALYSIS</p>
+        <h1>Understand an option before you trade.</h1>
+        <p>Enter the market values, choose a strategy, and see the possible price and risk.</p>
+      </div>
+      <div class="welcome-actions">
+        <button class="primary" id="run-hero" type="button">Run analysis <span>→</span></button>
+        <button class="outline" id="copy-btn" type="button">Copy summary</button>
+      </div>
+    </section>
+
+    <section class="metric-grid" id="metrics" aria-label="Key results">
+      <article><span class="metric-icon blue">₹</span><div><small>OPTION PRICE</small><strong id="m-price">—</strong><em>Black–Scholes model</em></div></article>
+      <article><span class="metric-icon purple">IV</span><div><small>ESTIMATED VOLATILITY</small><strong id="m-iv">—</strong><em id="m-signal">Waiting for analysis</em></div></article>
+      <article><span class="metric-icon green">RV</span><div><small>RECENT VOLATILITY</small><strong id="m-rv">—</strong><em>Needs enough market history</em></div></article>
+      <article><span class="metric-icon orange">ms</span><div><small>COMPUTATION TIME</small><strong id="m-latency">—</strong><em>Server processing time</em></div></article>
+    </section>
+
+    <section id="market" class="dashboard-grid">
+      <article class="card quote-card">
+        <div class="card-head">
+          <div><p class="eyebrow">MARKET PRICE</p><h2>Choose a stock</h2></div>
+          <span class="live-tag" id="quote-status"><i></i> Fetch a quote</span>
+        </div>
+        <div class="symbol-search">
+          <label class="search-label" for="symbol">NSE stock symbol</label>
+          <div class="symbol-bar">
+            <input id="symbol" autocomplete="off" placeholder="Try RELIANCE, TCS or BEL">
+            <button id="quote-btn" type="button">Get quote</button>
+          </div>
+          <div id="symbol-suggestions" class="suggestions" role="listbox"></div>
+        </div>
+        <div class="quote-price">
+          <div><small id="quote-symbol">NSE EQUITY</small><strong id="quote-last">—</strong><span id="quote-change">Search a symbol to update the option price</span></div>
+          <div class="quote-mini" id="quote-stats"><span>Open <b>—</b></span><span>High <b>—</b></span><span>Low <b>—</b></span></div>
+        </div>
+        <canvas id="quote-chart" height="210" aria-label="Recent stock price chart"></canvas>
+        <p class="chart-foot" id="quote-source">No market quote loaded.</p>
+      </article>
+
+      <article class="card vol-card">
+        <div class="card-head">
+          <div><p class="eyebrow">MARKET VOLATILITY</p><h2>How volatility affects value</h2></div>
+          <span class="pill" id="vol-regime">—</span>
+        </div>
+        <canvas id="vol-chart" height="210" aria-label="Position value across volatility"></canvas>
+        <div class="vol-legend"><span><i class="line blue-line"></i> Option value</span><span><i class="marker purple-marker"></i> Your volatility</span><span><i class="marker green-marker"></i> Recent volatility</span></div>
+        <div class="vol-info" id="vol-info"><span>Calculated volatility <b>—</b></span><span>30-day estimate <b>—</b></span><span>Estimated / recent <b>—</b></span></div>
+      </article>
+    </section>
+
+    <section id="pricing" class="section-heading">
+      <div><p class="eyebrow">OPTION DETAILS</p><h2>Enter your assumptions</h2></div>
+      <button class="outline" id="reset-btn" type="button">Reset values</button>
+    </section>
+
+    <section class="pricing-layout">
+      <article class="card inputs-card">
+        <div class="tabs"><button class="tab active" type="button">Main inputs</button><button class="tab" type="button">Market inputs</button></div>
+        <div class="form-grid">
+          <label>Current stock price<input id="spot" type="number" value="100" min="1" step="1"></label>
+          <label>Exercise (strike) price<input id="strike" type="number" value="100" min="1" step="1"></label>
+          <label>Expected volatility<input id="vol" type="number" value="0.25" min=".01" max="10" step=".01"></label>
+          <label>Interest rate<input id="rate" type="number" value=".05" min="0" max="1" step=".01"></label>
+          <label>Dividend yield<input id="dividend-yield" type="number" value="0" min="0" max="1" step=".001"></label>
+          <label>Time to expiry (years)<input id="maturity" type="number" value="1" min=".01" max="30" step=".05"></label>
+          <label>Option direction<select id="type"><option value="call">Call (buy/right to buy)</option><option value="put">Put (buy/right to sell)</option></select></label>
+        </div>
+        <div class="quick"><span>Example settings</span><button data-scenario="conservative" type="button">Low volatility</button><button data-scenario="base" type="button">Typical</button><button data-scenario="aggressive" type="button">High volatility</button></div>
+        <button class="primary full" id="run-btn" type="button">Calculate option <kbd>Alt P</kbd></button>
+      </article>
+
+      <article class="card models-card">
+        <div class="card-head"><div><p class="eyebrow">PRICE ESTIMATES</p><h2>Compare calculations</h2></div><span class="muted" id="request-time">—</span></div>
+        <div id="models" class="model-list">
+          <div class="model-row featured"><span class="model-dot blue"></span><div><b>Standard model</b><small>Common European option estimate</small></div><strong>—</strong></div>
+          <div class="model-row"><span class="model-dot purple"></span><div><b>Tree model</b><small>Flexible exercise estimate</small></div><strong>—</strong></div>
+          <div class="model-row"><span class="model-dot green"></span><div><b>Simulation model</b><small>Random-path estimate</small></div><strong>—</strong></div>
+        </div>
+        <div class="model-note" id="model-note">Run analysis to compare the calculations.</div>
+      </article>
+    </section>
+
+    <section id="greeks" class="section-heading">
+      <div><p class="eyebrow">RISK MEASURES</p><h2>See how price can change</h2></div>
+      <div class="segmented" aria-label="Choose a risk measure"><button class="active" type="button">Delta</button><button type="button">Gamma</button><button type="button">Vega</button><button type="button">Theta</button><button type="button">Rho</button><button type="button">Price</button></div>
+    </section>
+
+    <section class="greek-layout">
+      <article class="card">
+        <div class="greek-cards" id="greek-cards"></div>
+        <canvas id="greek-chart" height="230" aria-label="Selected risk measure across stock price"></canvas>
+        <p class="chart-foot" id="greek-chart-caption">How Delta changes as the stock price changes</p>
+      </article>
+      <article class="card surface-card">
+        <div class="card-head"><div><h2 id="surface-title">Delta surface</h2><p class="muted">Stock price × time remaining</p></div><span class="scale">Low <i></i> High</span></div>
+        <div id="surface-status" class="surface-status" role="status" aria-live="polite">Waiting for option details…</div>
+        <div id="surface" class="surface-plot" role="img" aria-label="3D risk measure surface"></div>
+      </article>
+    </section>
+
+    <section id="strategy" class="section-heading">
+      <div><p class="eyebrow">STRATEGY</p><h2>Choose a position</h2></div>
+      <select id="strategy"><option value="long_call">Buy call</option><option value="long_put">Buy put</option><option value="short_call">Sell call</option><option value="short_put">Sell put</option><option value="straddle">Buy call + put</option><option value="collar">Stock collar</option></select>
+    </section>
+
+    <section class="strategy-layout">
+      <article class="card payoff-card">
+        <div class="card-head"><div><h2 id="strategy-title">Buy call payoff</h2><p class="muted">Profit or loss when the option expires</p></div><span class="pill neutral">AT EXPIRY</span></div>
+        <canvas id="payoff-chart" height="255" aria-label="Strategy profit and loss chart"></canvas>
+        <div class="payoff-metrics" id="payoff-metrics"><span>Most you can lose <b>—</b></span><span>Break-even price <b>—</b></span><span>Most you can gain <b>—</b></span></div>
+      </article>
+      <article id="risk" class="card scenario-card">
+        <div class="card-head"><div><p class="eyebrow">RISK TEST</p><h2>Change the market</h2></div></div>
+        <div class="shock"><span>Stock price</span><input id="spot-shock" type="range" min="-20" max="20" value="0" aria-label="Stock price change"><b id="spot-shock-value">0%</b></div>
+        <div class="shock"><span>Volatility</span><input id="iv-shock" type="range" min="-20" max="20" value="0" aria-label="Volatility change"><b id="iv-shock-value">0%</b></div>
+        <div class="scenario-result"><small>ESTIMATED PROFIT / LOSS</small><strong id="scenario-pnl">—</strong><p>Based on the selected stock and volatility changes.</p></div>
+        <div class="limits"><span>Stock price risk <b>Shown above</b></span><span>Volatility risk <b id="vega-limit">—</b></span></div>
+      </article>
+    </section>
+
+    <footer>Option Pricer · Estimated values are not live NSE option-chain quotes.</footer>
+  </main>
+</div>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" crossorigin="anonymous"></script>
+<script src="app.js?v=18"></script>
+</body>
+</html>
