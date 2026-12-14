@@ -881,11 +881,11 @@
     const gridColor = isLight ? "#c6d1df" : "#526176";
     const width = bounds.width;
     const height = bounds.height;
-    const scale = Math.min((width - 145) / 2.3, (height - 65) / 2.5) * state.zoom * 0.8;
+    const scale = Math.min((width - 110) / 2.3, (height - 75) / 2.5) * state.zoom * 0.88;
     const tickFontSize = width < 420 ? 11 : 12;
     const axisFontSize = width < 420 ? 13 : 14;
-    const centerX = width * 0.42;
-    const centerY = height * 0.48;
+    const centerX = width * 0.43;
+    const centerY = height * 0.46;
     const yawCos = Math.cos(state.yaw);
     const yawSin = Math.sin(state.yaw);
     const pitchCos = Math.cos(state.pitch);
@@ -1046,9 +1046,9 @@
 
     context.save();
     context.strokeStyle = isLight ? "#34445c" : "#c2d0e2";
-    context.globalAlpha = isLight ? 0.18 : 0.24;
-    context.lineWidth = 0.65;
-    const meshLines = 12;
+    context.globalAlpha = isLight ? 0.28 : 0.34;
+    context.lineWidth = 0.75;
+    const meshLines = 20;
     for (let line = 0; line <= meshLines; line += 1) {
       const column = Math.round(line * (columns - 1) / meshLines);
       const row = Math.round(line * (rows - 1) / meshLines);
@@ -1150,17 +1150,15 @@
     context.lineTo(zAxisEnd.x, zAxisEnd.y);
     context.stroke();
 
-    function drawAxisTitle(label, start, end, insidePoint, offset, position = 0.5) {
+    function axisFrame(start, end, insidePoint) {
       const dx = end.x - start.x;
       const dy = end.y - start.y;
       const length = Math.hypot(dx, dy);
-      const midpointX = start.x + dx * position;
-      const midpointY = start.y + dy * position;
       let normalX = length ? -dy / length : 1;
       let normalY = length ? dx / length : 0;
       if (
-        normalX * (midpointX - insidePoint.x) +
-        normalY * (midpointY - insidePoint.y) < 0
+        normalX * ((start.x + end.x) / 2 - insidePoint.x) +
+        normalY * ((start.y + end.y) / 2 - insidePoint.y) < 0
       ) {
         normalX *= -1;
         normalY *= -1;
@@ -1169,6 +1167,13 @@
       let angle = Math.atan2(dy, dx);
       if (angle > Math.PI / 2) angle -= Math.PI;
       else if (angle < -Math.PI / 2) angle += Math.PI;
+      return { normalX, normalY, angle };
+    }
+
+    function drawAxisTitle(label, start, end, insidePoint, offset, position = 0.5) {
+      const { normalX, normalY, angle } = axisFrame(start, end, insidePoint);
+      const midpointX = start.x + (end.x - start.x) * position;
+      const midpointY = start.y + (end.y - start.y) * position;
 
       context.save();
       context.translate(midpointX + normalX * offset, midpointY + normalY * offset);
@@ -1179,20 +1184,52 @@
       context.restore();
     }
 
+    function drawAxisTicks(start, end, insidePoint, values, formatter) {
+      const { normalX, normalY, angle } = axisFrame(start, end, insidePoint);
+      context.save();
+      context.font = `${tickFontSize}px sans-serif`;
+      context.fillStyle = textColor;
+      context.strokeStyle = textColor;
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      values.forEach((value, index) => {
+        const fraction = index / (values.length - 1);
+        const pointX = start.x + (end.x - start.x) * fraction;
+        const pointY = start.y + (end.y - start.y) * fraction;
+        context.beginPath();
+        context.moveTo(pointX + normalX * 3, pointY + normalY * 3);
+        context.lineTo(pointX + normalX * 8, pointY + normalY * 8);
+        context.stroke();
+        context.save();
+        context.translate(pointX + normalX * 18, pointY + normalY * 18);
+        context.rotate(angle);
+        context.fillText(formatter(value), 0, 0);
+        context.restore();
+      });
+      context.restore();
+    }
+
     context.font = `${tickFontSize}px sans-serif`;
     context.fillStyle = textColor;
-    context.textAlign = "center";
-    for (let tick = 0; tick <= 2; tick += 1) {
-      const fraction = tick / 2;
-      const xPoint = project(fraction, 0, minValue);
-      const xValue = data.spot[Math.round(fraction * (columns - 1))];
-      context.fillText(Number(xValue).toFixed(0), xPoint.x, xPoint.y + 23);
-      const yPoint = project(0, fraction, minValue);
-      const yValue = dteMin + fraction * dteRange;
-      context.textAlign = "left";
-      context.fillText(Number(yValue).toFixed(0), yPoint.x + 10, yPoint.y + 4);
-      context.textAlign = "center";
-    }
+    const baseCenter = base.reduce(
+      (center, point) => ({ x: center.x + point.x / 4, y: center.y + point.y / 4 }),
+      { x: 0, y: 0 },
+    );
+    drawAxisTicks(
+      base[0],
+      base[1],
+      baseCenter,
+      Array.from({ length: 5 }, (_, index) =>
+        Number(data.spot[Math.round(index * (columns - 1) / 4)])),
+      (value) => value.toFixed(0),
+    );
+    drawAxisTicks(
+      base[0],
+      base[3],
+      baseCenter,
+      Array.from({ length: 5 }, (_, index) => dteMin + index * dteRange / 4),
+      (value) => value.toFixed(0),
+    );
     const projectedZAxisLength = Math.hypot(
       zAxisEnd.x - zAxisStart.x,
       zAxisEnd.y - zAxisStart.y,
@@ -1203,33 +1240,34 @@
     for (const fraction of zTickFractions) {
       const zValue = minValue + fraction * valueRange;
       const zPoint = project(zAxisSpot, zAxisDte, zValue);
+      const zDirectionX = zAxisEnd.x - zAxisStart.x;
+      const zDirectionY = zAxisEnd.y - zAxisStart.y;
+      const zLength = Math.hypot(zDirectionX, zDirectionY) || 1;
+      const zNormalX = -zDirectionY / zLength;
+      const zNormalY = zDirectionX / zLength;
       context.beginPath();
-      context.moveTo(zPoint.x - 4, zPoint.y);
-      context.lineTo(zPoint.x + 4, zPoint.y);
+      context.moveTo(zPoint.x - zNormalX * 4, zPoint.y - zNormalY * 4);
+      context.lineTo(zPoint.x + zNormalX * 4, zPoint.y + zNormalY * 4);
       context.strokeStyle = textColor;
       context.stroke();
-      const tickOnRight = zAxisStart.x > width / 2;
-      context.textAlign = tickOnRight ? "left" : "right";
+      const tickOnRight = zNormalX > 0;
+      context.textAlign = "center";
       context.fillText(
         zValue.toPrecision(4),
-        zPoint.x + (tickOnRight ? 8 : -8),
-        zPoint.y + 4,
+        zPoint.x + zNormalX * (tickOnRight ? 13 : -13),
+        zPoint.y + zNormalY * (tickOnRight ? 13 : -13) + 4,
       );
     }
 
     context.font = `600 ${axisFontSize}px sans-serif`;
-    const baseCenter = base.reduce(
-      (center, point) => ({ x: center.x + point.x / 4, y: center.y + point.y / 4 }),
-      { x: 0, y: 0 },
-    );
-    drawAxisTitle("X: Spot price (₹)", base[0], base[1], baseCenter, 38);
-    drawAxisTitle("Y: Days to expiry", base[0], base[3], baseCenter, 30, 1.35);
+    drawAxisTitle("Spot price (₹)", base[0], base[1], baseCenter, 38);
+    drawAxisTitle("Days to expiry", base[0], base[3], baseCenter, 34);
     drawAxisTitle(
-      `Z: ${meta.label}`,
+      meta.label,
       zAxisStart,
       zAxisEnd,
       project(0.5, 0.5, minValue),
-      32,
+      48,
       1,
     );
 
@@ -1445,7 +1483,7 @@
           opacity: 1,
           lighting: { ambient: 0.75, diffuse: 0.85, specular: 0.05, roughness: 0.8 },
           colorbar: { title: { text: meta.sym } },
-          hovertemplate: "Spot: ₹%{x:.2f}<br>DTE: %{y:.2f} days<br>" +
+          hovertemplate: "Spot: ₹%{x:.6g}<br>DTE: %{y:.6g} days<br>" +
             `${meta.label}: %{z:.8g}<extra></extra>`,
           contours: { z: { show: true, usecolormap: true, project: { z: true } } },
         }, buildSurfaceVolumeMesh(data, surfaceMinimum, surfaceMaximum), {
