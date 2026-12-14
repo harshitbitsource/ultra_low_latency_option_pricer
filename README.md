@@ -44,5 +44,5 @@ optionally `PORT`). The Docker image already binds `0.0.0.0` for container use.
 - Underlying price history is supplemental Yahoo Finance data when NSE does not
   provide bars. Historical bars and option prices may be unavailable.
 - Estimated option prices and IV are model scenarios, not live option-chain data.
-- The 3D Greeks surface uses analytic European Black–Scholes formulas with continuous dividend yield; Plotly.js is loaded from its pinned CDN URL.
+- The Greeks surface uses analytic European Black–Scholes formulas with continuous dividend yield; it renders as an interactive 3D Plotly surface when WebGL is available and as a rotatable software-rendered 3D surface otherwise.
 - The frontend is a minimal static page served from `frontend/index.html`.
