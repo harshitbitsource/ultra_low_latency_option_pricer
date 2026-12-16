@@ -32,6 +32,12 @@
   let analyticsRevision = 0;
   let quoteRevision = 0;
   let surfaceRevision = 0;
+  let surfacePointRequest;
+  let surfacePointRevision = 0;
+  let webGLSupported;
+  let softwareSurface;
+  let plotlySurfaceElement;
+  let plotlySurfaceClickHandler;
 
   // ---------------------------------------------------------------------------
   // Black–Scholes pricing + Greeks (client-side, so every chart recomputes from
@@ -556,14 +562,903 @@
   }
 
   // ---- Vectorized, interactive 3D Greeks surface ----------------------------
+  function canRenderWebGL() {
+    if (webGLSupported === undefined) {
+      const canvas = document.createElement("canvas");
+      webGLSupported = Boolean(
+        window.WebGLRenderingContext &&
+        (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"))
+      );
+    }
+    return webGLSupported;
+  }
+
+  const VIRIDIS = ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"];
+
+  function surfaceColor(value) {
+    const position = clamp(value, 0, 1) * (VIRIDIS.length - 1);
+    const index = Math.floor(position);
+    const fraction = position - index;
+    const from = VIRIDIS[index].match(/[0-9a-f]{2}/gi).map((part) => parseInt(part, 16));
+    const to = VIRIDIS[Math.min(index + 1, VIRIDIS.length - 1)]
+      .match(/[0-9a-f]{2}/gi).map((part) => parseInt(part, 16));
+    return `rgb(${from.map((part, channel) =>
+      Math.round(part + (to[channel] - part) * fraction)).join(",")})`;
+  }
+
+  function shadedSurfaceColor(value, shade) {
+    const channels = surfaceColor(value).match(/\d+/g).map(Number);
+    return `rgb(${channels.map((channel) => Math.round(channel * shade)).join(",")})`;
+  }
+
+  function buildSurfaceVolumeMesh(data, minValue, maxValue) {
+    const x = [];
+    const y = [];
+    const z = [];
+    const intensity = [];
+    const i = [];
+    const j = [];
+    const k = [];
+    const rows = data.z.length;
+    const columns = data.z[0].length;
+
+    function addQuad(vertices) {
+      const offset = x.length;
+      for (const [spot, dte, value] of vertices) {
+        x.push(spot);
+        y.push(dte);
+        z.push(value);
+        intensity.push(value);
+      }
+      i.push(offset, offset);
+      j.push(offset + 1, offset + 2);
+      k.push(offset + 2, offset + 3);
+    }
+
+    const lowDte = data.dte[0];
+    const highDte = data.dte[rows - 1];
+    const lowSpot = data.spot[0];
+    const highSpot = data.spot[columns - 1];
+    for (let column = 0; column < columns - 1; column += 1) {
+      for (const row of [0, rows - 1]) {
+        const first = data.z[row][column];
+        const second = data.z[row][column + 1];
+        if (Math.max(first, second) <= minValue) continue;
+        const dte = data.dte[row];
+        addQuad([
+          [data.spot[column], dte, first],
+          [data.spot[column + 1], dte, second],
+          [data.spot[column + 1], dte, minValue],
+          [data.spot[column], dte, minValue],
+        ]);
+      }
+    }
+    for (let row = 0; row < rows - 1; row += 1) {
+      for (const column of [0, columns - 1]) {
+        const first = data.z[row][column];
+        const second = data.z[row + 1][column];
+        if (Math.max(first, second) <= minValue) continue;
+        const spot = data.spot[column];
+        addQuad([
+          [spot, data.dte[row], first],
+          [spot, data.dte[row + 1], second],
+          [spot, data.dte[row + 1], minValue],
+          [spot, data.dte[row], minValue],
+        ]);
+      }
+    }
+    addQuad([
+      [lowSpot, lowDte, minValue],
+      [highSpot, lowDte, minValue],
+      [highSpot, highDte, minValue],
+      [lowSpot, highDte, minValue],
+    ]);
+
+    return {
+      type: "mesh3d",
+      x,
+      y,
+      z,
+      i,
+      j,
+      k,
+      intensity,
+      intensitymode: "vertex",
+      colorscale: "Viridis",
+      cmin: minValue,
+      cmax: maxValue > minValue ? maxValue : minValue + 1,
+      showscale: false,
+      hoverinfo: "skip",
+      lighting: { ambient: 0.65, diffuse: 0.75, specular: 0.05, roughness: 0.8 },
+    };
+  }
+
+  function interpolateSurfaceTriangle(cursor, vertices) {
+    const [a, b, c] = vertices;
+    const denominator =
+      (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+    if (Math.abs(denominator) < 1e-9) return null;
+    const weightA = (
+      (b.y - c.y) * (cursor.x - c.x) +
+      (c.x - b.x) * (cursor.y - c.y)
+    ) / denominator;
+    const weightB = (
+      (c.y - a.y) * (cursor.x - c.x) +
+      (a.x - c.x) * (cursor.y - c.y)
+    ) / denominator;
+    const weightC = 1 - weightA - weightB;
+    if (Math.min(weightA, weightB, weightC) < -1e-6) return null;
+    return {
+      spot: weightA * a.spot + weightB * b.spot + weightC * c.spot,
+      dte: weightA * a.dte + weightB * b.dte + weightC * c.dte,
+      depth: weightA * a.depth + weightB * b.depth + weightC * c.depth,
+      x: cursor.x,
+      y: cursor.y,
+    };
+  }
+
+  function locateSurfacePoint(data, points, cursor, volumeTriangles = []) {
+    let nearest = null;
+    points.forEach((row, rowIndex) => row.forEach((point, columnIndex) => {
+      const distance = Math.hypot(point.x - cursor.x, point.y - cursor.y);
+      if (!nearest || distance < nearest.distance) {
+        nearest = { distance, rowIndex, columnIndex };
+      }
+    }));
+
+    let selected = null;
+    if (nearest && nearest.distance <= 18) {
+      for (let row = Math.max(0, nearest.rowIndex - 1); row <= Math.min(points.length - 2, nearest.rowIndex); row += 1) {
+        for (let column = Math.max(0, nearest.columnIndex - 1); column <= Math.min(points[0].length - 2, nearest.columnIndex); column += 1) {
+          const triangles = [
+            [[row, column], [row, column + 1], [row + 1, column + 1]],
+            [[row, column], [row + 1, column + 1], [row + 1, column]],
+          ];
+          for (const triangle of triangles) {
+            const vertices = triangle.map(([rowIndex, columnIndex]) => ({
+              ...points[rowIndex][columnIndex],
+              spot: Number(data.spot[columnIndex]),
+              dte: Number(data.dte[rowIndex]),
+            }));
+            const candidate = interpolateSurfaceTriangle(cursor, vertices);
+            if (candidate && (!selected || candidate.depth > selected.depth)) {
+              selected = candidate;
+            }
+          }
+        }
+      }
+    }
+
+    for (const triangle of volumeTriangles) {
+      const candidate = interpolateSurfaceTriangle(cursor, triangle);
+      if (candidate && (!selected || candidate.depth > selected.depth)) {
+        selected = candidate;
+      }
+    }
+    return selected;
+  }
+
+  function cancelExactSurfacePoint() {
+    if (surfacePointRequest) surfacePointRequest.abort();
+    surfacePointRequest = null;
+    surfacePointRevision += 1;
+  }
+
+  async function fetchExactSurfaceMetrics(inputs, point) {
+    cancelExactSurfacePoint();
+    const request = new AbortController();
+    surfacePointRequest = request;
+    const revision = surfacePointRevision;
+    const query = new URLSearchParams({
+      spot: String(point.spot),
+      strike: String(inputs.strike),
+      rate: String(inputs.rate),
+      dividend_yield: String(inputs.dividendYield),
+      maturity: String(point.dte / 365),
+      vol: String(inputs.vol),
+      type: inputs.type,
+    });
+    try {
+      const metrics = await fetchJSON(`/api/greeks?${query}`, { signal: request.signal });
+      return revision === surfacePointRevision ? metrics : null;
+    } finally {
+      if (surfacePointRequest === request) surfacePointRequest = null;
+    }
+  }
+
+  async function selectExactSurfacePoint(state, point) {
+    state.selectedPoint = { ...point, pending: true };
+    setText("surface-status", `Calculating exact ${state.meta.label} at this point…`);
+    drawSoftwareSurface(state);
+    try {
+      const metrics = await fetchExactSurfaceMetrics(state.inputs, point);
+      if (!metrics || softwareSurface !== state) return;
+      const exactValue = metrics[state.data.metric];
+      if (!Number.isFinite(exactValue)) throw new Error("The pricing API returned no value for this Greek");
+      state.selectedPoint = { ...point, exactValue };
+      setText(
+        "surface-status",
+        `Exact ${state.meta.label} · spot ₹${point.spot.toPrecision(10)} · ` +
+          `${point.dte.toPrecision(10)} DTE · ${exactValue.toPrecision(10)}`,
+      );
+    } catch (error) {
+      if (error.name === "AbortError" || softwareSurface !== state) return;
+      state.selectedPoint = { ...point, error: true };
+      setText("surface-status", "Exact point calculation failed; check the connection and click the surface again.");
+    }
+    drawSoftwareSurface(state);
+  }
+
+  async function updatePlotlySurfaceSelection(
+    plot, inputs, metric, point, data, zMinimum, exactValue,
+  ) {
+    const metrics = Number.isFinite(exactValue) ? null : bsGreeks(
+      point.spot,
+      inputs.strike,
+      inputs.rate,
+      point.dte / 365,
+      inputs.vol,
+      inputs.type,
+      inputs.dividendYield,
+    );
+    const value = Number.isFinite(exactValue) ? exactValue : metrics?.[metric];
+    if (!Number.isFinite(value)) return;
+    const minSpot = Number(data.spot[0]);
+    const minDte = Number(data.dte[0]);
+    const guideX = [
+      point.spot, point.spot, null,
+      point.spot, point.spot, null,
+      point.spot, minSpot,
+    ];
+    const guideY = [
+      point.dte, point.dte, null,
+      point.dte, minDte, null,
+      point.dte, point.dte,
+    ];
+    const guideZ = [
+      value, zMinimum, null,
+      zMinimum, zMinimum, null,
+      zMinimum, zMinimum,
+    ];
+    await window.Plotly.restyle(plot, {
+      x: [guideX, guideX],
+      y: [guideY, guideY],
+      z: [guideZ, guideZ],
+      "line.color": ["#111827", "#ffffff"],
+    }, [2, 3]);
+    await window.Plotly.restyle(plot, {
+      x: [[point.spot]],
+      y: [[point.dte]],
+      z: [[value]],
+      "marker.color": "#ffffff",
+    }, [4]);
+  }
+
+  async function selectExactPlotlyPoint(plot, inputs, metric, point, data, zMinimum) {
+    const meta = GREEK_META[metric];
+    setText("surface-status", `Calculating exact ${meta.label} at this point…`);
+    try {
+      await updatePlotlySurfaceSelection(plot, inputs, metric, point, data, zMinimum);
+      const metrics = await fetchExactSurfaceMetrics(inputs, point);
+      if (!metrics) return;
+      const exactValue = metrics[metric];
+      if (!Number.isFinite(exactValue)) throw new Error("The pricing API returned no value for this Greek");
+      await updatePlotlySurfaceSelection(
+        plot, inputs, metric, point, data, zMinimum, exactValue,
+      );
+      setText(
+        "surface-status",
+        `Exact ${meta.label} · spot ₹${point.spot.toPrecision(10)} · ` +
+          `${point.dte.toPrecision(10)} DTE · ${exactValue.toPrecision(10)}`,
+      );
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      setText("surface-status", "Exact point calculation failed; check the connection and click the surface again.");
+    }
+  }
+
+  function drawSoftwareSurface(state) {
+    const { canvas, context, data, meta } = state;
+    const bounds = canvas.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const pixelRatio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(bounds.width * pixelRatio);
+    canvas.height = Math.round(bounds.height * pixelRatio);
+    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    context.clearRect(0, 0, bounds.width, bounds.height);
+
+    const rows = data.z.length;
+    const columns = data.z[0].length;
+    const values = data.z.flat();
+    const dteMin = Number(data.dte[0]);
+    const dteRange = Number(data.dte[rows - 1]) - dteMin || 1;
+    const minValue = Math.min(...values);
+    const maxValue = Math.max(...values);
+    const valueRange = maxValue - minValue;
+    const range = valueRange || 1;
+    const isLight = !document.body.classList.contains("dark");
+    const textColor = isLight ? "#34445c" : "#c2d0e2";
+    const gridColor = isLight ? "#c6d1df" : "#526176";
+    const width = bounds.width;
+    const height = bounds.height;
+    const scale = Math.min((width - 110) / 2.3, (height - 75) / 2.5) * state.zoom * 0.88;
+    const tickFontSize = width < 420 ? 11 : 12;
+    const axisFontSize = width < 420 ? 13 : 14;
+    const centerX = width * 0.43;
+    const centerY = height * 0.46;
+    const yawCos = Math.cos(state.yaw);
+    const yawSin = Math.sin(state.yaw);
+    const pitchCos = Math.cos(state.pitch);
+    const pitchSin = Math.sin(state.pitch);
+
+    function project(xIndex, yIndex, zValue) {
+      const x = (xIndex - 0.5) * 1.95;
+      const y = (yIndex - 0.5) * 1.4;
+      const z = ((zValue - minValue) / range) * 1.15;
+      const rotatedX = x * yawCos - y * yawSin;
+      const rotatedY = x * yawSin + y * yawCos;
+      const vertical = rotatedY * pitchSin + z * pitchCos;
+      return {
+        x: centerX + rotatedX * scale,
+        y: centerY - vertical * scale,
+        depth: rotatedY * pitchCos - z * pitchSin,
+      };
+    }
+
+    context.lineWidth = 1;
+    context.strokeStyle = gridColor;
+    context.globalAlpha = 0.55;
+    for (let tick = 0; tick <= 6; tick += 1) {
+      const fraction = tick / 6;
+      const xStart = project(fraction, 0, minValue);
+      const xEnd = project(fraction, 1, minValue);
+      const yStart = project(0, fraction, minValue);
+      const yEnd = project(1, fraction, minValue);
+      context.beginPath();
+      context.moveTo(xStart.x, xStart.y);
+      context.lineTo(xEnd.x, xEnd.y);
+      context.moveTo(yStart.x, yStart.y);
+      context.lineTo(yEnd.x, yEnd.y);
+      context.stroke();
+    }
+    context.globalAlpha = 1;
+
+    const points = data.z.map((row, rowIndex) =>
+      row.map((value, columnIndex) =>
+        project(
+          columnIndex / (columns - 1),
+          (Number(data.dte[rowIndex]) - dteMin) / dteRange,
+          value,
+        )));
+    state.points = points;
+    const base = [
+      project(0, 0, minValue),
+      project(1, 0, minValue),
+      project(1, 1, minValue),
+      project(0, 1, minValue),
+    ];
+    context.beginPath();
+    context.moveTo(base[0].x, base[0].y);
+    for (const point of base.slice(1)) context.lineTo(point.x, point.y);
+    context.closePath();
+    context.fillStyle = surfaceColor(0);
+    context.fill();
+
+    const cells = [];
+    for (let row = 0; row < rows - 1; row += 1) {
+      for (let column = 0; column < columns - 1; column += 1) {
+        const corners = [
+          points[row][column],
+          points[row][column + 1],
+          points[row + 1][column + 1],
+          points[row + 1][column],
+        ];
+        const average = (
+          data.z[row][column] + data.z[row][column + 1] +
+          data.z[row + 1][column + 1] + data.z[row + 1][column]
+        ) / 4;
+        cells.push({
+          corners,
+          depth: corners.reduce((sum, point) => sum + point.depth, 0) / corners.length,
+          color: surfaceColor((average - minValue) / range),
+        });
+      }
+    }
+
+    function floorPoint(row, column) {
+      return project(
+        column / (columns - 1),
+        (Number(data.dte[row]) - dteMin) / dteRange,
+        minValue,
+      );
+    }
+
+    const volumeTriangles = [];
+    function addWallSegment(
+      topStart, topEnd, bottomStart, bottomEnd, valueStart, valueEnd,
+      spotStart, dteStart, spotEnd, dteEnd,
+    ) {
+      const average = (valueStart + valueEnd) / 2;
+      if (average <= minValue) return;
+      const corners = [topStart, topEnd, bottomEnd, bottomStart];
+      const pickVertices = [
+        { ...topStart, spot: spotStart, dte: dteStart },
+        { ...topEnd, spot: spotEnd, dte: dteEnd },
+        { ...bottomEnd, spot: spotEnd, dte: dteEnd },
+        { ...bottomStart, spot: spotStart, dte: dteStart },
+      ];
+      volumeTriangles.push(
+        [pickVertices[0], pickVertices[1], pickVertices[2]],
+        [pickVertices[0], pickVertices[2], pickVertices[3]],
+      );
+      cells.push({
+        corners,
+        depth: corners.reduce((sum, point) => sum + point.depth, 0) / corners.length,
+        color: shadedSurfaceColor((average - minValue) / range, 0.68),
+      });
+    }
+
+    const lastRow = rows - 1;
+    const lastColumn = columns - 1;
+    for (let column = 0; column < lastColumn; column += 1) {
+      addWallSegment(
+        points[0][column], points[0][column + 1],
+        floorPoint(0, column), floorPoint(0, column + 1),
+        data.z[0][column], data.z[0][column + 1],
+        Number(data.spot[column]), Number(data.dte[0]),
+        Number(data.spot[column + 1]), Number(data.dte[0]),
+      );
+      addWallSegment(
+        points[lastRow][column], points[lastRow][column + 1],
+        floorPoint(lastRow, column), floorPoint(lastRow, column + 1),
+        data.z[lastRow][column], data.z[lastRow][column + 1],
+        Number(data.spot[column]), Number(data.dte[lastRow]),
+        Number(data.spot[column + 1]), Number(data.dte[lastRow]),
+      );
+    }
+    for (let row = 0; row < lastRow; row += 1) {
+      addWallSegment(
+        points[row][0], points[row + 1][0],
+        floorPoint(row, 0), floorPoint(row + 1, 0),
+        data.z[row][0], data.z[row + 1][0],
+        Number(data.spot[0]), Number(data.dte[row]),
+        Number(data.spot[0]), Number(data.dte[row + 1]),
+      );
+      addWallSegment(
+        points[row][lastColumn], points[row + 1][lastColumn],
+        floorPoint(row, lastColumn), floorPoint(row + 1, lastColumn),
+        data.z[row][lastColumn], data.z[row + 1][lastColumn],
+        Number(data.spot[lastColumn]), Number(data.dte[row]),
+        Number(data.spot[lastColumn]), Number(data.dte[row + 1]),
+      );
+    }
+    state.volumeTriangles = volumeTriangles;
+
+    cells.sort((left, right) => left.depth - right.depth);
+    for (const cell of cells) {
+      context.beginPath();
+      context.moveTo(cell.corners[0].x, cell.corners[0].y);
+      for (const point of cell.corners.slice(1)) context.lineTo(point.x, point.y);
+      context.closePath();
+      context.fillStyle = cell.color;
+      context.fill();
+    }
+
+    context.save();
+    context.strokeStyle = isLight ? "#34445c" : "#c2d0e2";
+    context.globalAlpha = isLight ? 0.28 : 0.34;
+    context.lineWidth = 0.75;
+    const meshLines = 20;
+    for (let line = 0; line <= meshLines; line += 1) {
+      const column = Math.round(line * (columns - 1) / meshLines);
+      const row = Math.round(line * (rows - 1) / meshLines);
+      context.beginPath();
+      points.forEach((pointRow, rowIndex) => {
+        const point = pointRow[column];
+        if (rowIndex === 0) context.moveTo(point.x, point.y);
+        else context.lineTo(point.x, point.y);
+      });
+      context.stroke();
+      context.beginPath();
+      points[row].forEach((point, columnIndex) => {
+        if (columnIndex === 0) context.moveTo(point.x, point.y);
+        else context.lineTo(point.x, point.y);
+      });
+      context.stroke();
+    }
+    context.restore();
+
+    const hoverPoint = state.cursor
+      ? locateSurfacePoint(data, points, state.cursor, volumeTriangles)
+      : null;
+    const selectedPoint = state.selectedPoint || hoverPoint;
+    let selectedScreenPoint = null;
+    if (state.selectedPoint) {
+      const selectedMetrics = bsGreeks(
+        state.selectedPoint.spot,
+        state.inputs.strike,
+        state.inputs.rate,
+        state.selectedPoint.dte / 365,
+        state.inputs.vol,
+        state.inputs.type,
+        state.inputs.dividendYield,
+      );
+      const selectedValue = Number.isFinite(state.selectedPoint.exactValue)
+        ? state.selectedPoint.exactValue
+        : selectedMetrics?.[data.metric];
+      if (Number.isFinite(selectedValue)) {
+        const spotRange = Number(data.spot[columns - 1]) - Number(data.spot[0]) || 1;
+        const spotFraction = clamp(
+          (state.selectedPoint.spot - Number(data.spot[0])) / spotRange,
+          0,
+          1,
+        );
+        const dteFraction = clamp(
+          (state.selectedPoint.dte - dteMin) / dteRange,
+          0,
+          1,
+        );
+        selectedScreenPoint = project(spotFraction, dteFraction, selectedValue);
+        const floor = project(spotFraction, dteFraction, minValue);
+        const spotAxis = project(spotFraction, 0, minValue);
+        const dteAxis = project(0, dteFraction, minValue);
+        context.save();
+        context.strokeStyle = "#111827";
+        context.fillStyle = "#ffffff";
+        context.lineWidth = 3.5;
+        context.setLineDash([4, 3]);
+        context.beginPath();
+        context.moveTo(selectedScreenPoint.x, selectedScreenPoint.y);
+        context.lineTo(floor.x, floor.y);
+        context.lineTo(spotAxis.x, spotAxis.y);
+        context.moveTo(floor.x, floor.y);
+        context.lineTo(dteAxis.x, dteAxis.y);
+        context.stroke();
+        context.strokeStyle = "#ffffff";
+        context.lineWidth = 1.4;
+        context.stroke();
+        context.setLineDash([]);
+        for (const point of [selectedScreenPoint, floor, spotAxis, dteAxis]) {
+          context.beginPath();
+          context.arc(point.x, point.y, point === selectedScreenPoint ? 4 : 2.5, 0, 2 * Math.PI);
+          context.fill();
+          context.strokeStyle = "#111827";
+          context.lineWidth = 1;
+          context.stroke();
+        }
+        context.restore();
+      }
+    }
+
+    const zAxisCornerIndex = base.reduce(
+      (rightmost, point, index) => point.x > base[rightmost].x ? index : rightmost,
+      0,
+    );
+    const zAxisSpot = zAxisCornerIndex === 1 || zAxisCornerIndex === 2 ? 1 : 0;
+    const zAxisDte = zAxisCornerIndex >= 2 ? 1 : 0;
+    const zAxisStart = base[zAxisCornerIndex];
+    const zAxisEnd = project(zAxisSpot, zAxisDte, maxValue);
+    context.strokeStyle = textColor;
+    context.lineWidth = 1.5;
+    context.beginPath();
+    context.moveTo(base[0].x, base[0].y);
+    context.lineTo(base[1].x, base[1].y);
+    context.lineTo(base[2].x, base[2].y);
+    context.lineTo(base[3].x, base[3].y);
+    context.lineTo(base[0].x, base[0].y);
+    context.moveTo(zAxisStart.x, zAxisStart.y);
+    context.lineTo(zAxisEnd.x, zAxisEnd.y);
+    context.stroke();
+
+    function axisFrame(start, end, insidePoint) {
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const length = Math.hypot(dx, dy);
+      let normalX = length ? -dy / length : 1;
+      let normalY = length ? dx / length : 0;
+      if (
+        normalX * ((start.x + end.x) / 2 - insidePoint.x) +
+        normalY * ((start.y + end.y) / 2 - insidePoint.y) < 0
+      ) {
+        normalX *= -1;
+        normalY *= -1;
+      }
+
+      let angle = Math.atan2(dy, dx);
+      if (angle > Math.PI / 2) angle -= Math.PI;
+      else if (angle < -Math.PI / 2) angle += Math.PI;
+      return { normalX, normalY, angle };
+    }
+
+    function drawAxisTitle(label, start, end, insidePoint, offset, position = 0.5) {
+      const { normalX, normalY, angle } = axisFrame(start, end, insidePoint);
+      const midpointX = start.x + (end.x - start.x) * position;
+      const midpointY = start.y + (end.y - start.y) * position;
+
+      context.save();
+      context.translate(midpointX + normalX * offset, midpointY + normalY * offset);
+      context.rotate(angle);
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(label, 0, 0);
+      context.restore();
+    }
+
+    function drawAxisTicks(start, end, insidePoint, values, formatter) {
+      const { normalX, normalY, angle } = axisFrame(start, end, insidePoint);
+      context.save();
+      context.font = `${tickFontSize}px sans-serif`;
+      context.fillStyle = textColor;
+      context.strokeStyle = textColor;
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      values.forEach((value, index) => {
+        const fraction = index / (values.length - 1);
+        const pointX = start.x + (end.x - start.x) * fraction;
+        const pointY = start.y + (end.y - start.y) * fraction;
+        context.beginPath();
+        context.moveTo(pointX + normalX * 3, pointY + normalY * 3);
+        context.lineTo(pointX + normalX * 8, pointY + normalY * 8);
+        context.stroke();
+        context.save();
+        context.translate(pointX + normalX * 18, pointY + normalY * 18);
+        context.rotate(angle);
+        context.fillText(formatter(value), 0, 0);
+        context.restore();
+      });
+      context.restore();
+    }
+
+    context.font = `${tickFontSize}px sans-serif`;
+    context.fillStyle = textColor;
+    const baseCenter = base.reduce(
+      (center, point) => ({ x: center.x + point.x / 4, y: center.y + point.y / 4 }),
+      { x: 0, y: 0 },
+    );
+    drawAxisTicks(
+      base[0],
+      base[1],
+      baseCenter,
+      Array.from({ length: 8 }, (_, index) =>
+        Number(data.spot[Math.round(index * (columns - 1) / 7)])),
+      (value) => value.toFixed(0),
+    );
+    drawAxisTicks(
+      base[0],
+      base[3],
+      baseCenter,
+      Array.from({ length: 8 }, (_, index) => dteMin + index * dteRange / 7),
+      (value) => value.toFixed(0),
+    );
+    const projectedZAxisLength = Math.hypot(
+      zAxisEnd.x - zAxisStart.x,
+      zAxisEnd.y - zAxisStart.y,
+    );
+    const zTickCount = valueRange === 0
+      ? 1
+      : projectedZAxisLength < 70
+        ? 4
+        : projectedZAxisLength < 110
+          ? 6
+          : 8;
+    const zTickFractions = Array.from(
+      { length: zTickCount },
+      (_, index) => zTickCount === 1 ? 0 : index / (zTickCount - 1),
+    );
+    for (const fraction of zTickFractions) {
+      const zValue = minValue + fraction * valueRange;
+      const zPoint = project(zAxisSpot, zAxisDte, zValue);
+      const zDirectionX = zAxisEnd.x - zAxisStart.x;
+      const zDirectionY = zAxisEnd.y - zAxisStart.y;
+      const zLength = Math.hypot(zDirectionX, zDirectionY) || 1;
+      const zNormalX = -zDirectionY / zLength;
+      const zNormalY = zDirectionX / zLength;
+      context.beginPath();
+      context.moveTo(zPoint.x - zNormalX * 4, zPoint.y - zNormalY * 4);
+      context.lineTo(zPoint.x + zNormalX * 4, zPoint.y + zNormalY * 4);
+      context.strokeStyle = textColor;
+      context.stroke();
+      const tickOnRight = zNormalX > 0;
+      context.textAlign = "center";
+      context.fillText(
+        zValue.toPrecision(4),
+        zPoint.x + zNormalX * (tickOnRight ? 13 : -13),
+        zPoint.y + zNormalY * (tickOnRight ? 13 : -13) + 4,
+      );
+    }
+
+    context.font = `600 ${axisFontSize}px sans-serif`;
+    drawAxisTitle("Spot price (₹)", base[0], base[1], baseCenter, 38);
+    drawAxisTitle("Days to expiry", base[0], base[3], baseCenter, 34);
+    drawAxisTitle(
+      meta.label,
+      zAxisStart,
+      zAxisEnd,
+      project(0.5, 0.5, minValue),
+      48,
+      1,
+    );
+
+    context.font = `${tickFontSize}px sans-serif`;
+    const colorBarX = width - 74;
+    const colorBarY = 38;
+    const colorBarHeight = Math.max(100, height - 95);
+    const gradient = context.createLinearGradient(0, colorBarY, 0, colorBarY + colorBarHeight);
+    VIRIDIS.forEach((color, index) =>
+      gradient.addColorStop(1 - index / (VIRIDIS.length - 1), color));
+    context.fillStyle = gradient;
+    context.fillRect(colorBarX, colorBarY, 12, colorBarHeight);
+    context.fillStyle = textColor;
+    context.textAlign = "center";
+    context.fillText(meta.sym, colorBarX + 6, colorBarY - 10);
+    context.textAlign = "left";
+    context.fillText(maxValue.toPrecision(4), colorBarX + 16, colorBarY + 4);
+    context.fillText(minValue.toPrecision(4), colorBarX + 16, colorBarY + colorBarHeight);
+
+    if (selectedPoint) {
+      if (state.selectedPoint) {
+        context.beginPath();
+        const markerPoint = selectedScreenPoint || selectedPoint;
+        context.arc(markerPoint.x, markerPoint.y, 4, 0, 2 * Math.PI);
+        context.fillStyle = "#fff";
+        context.fill();
+        context.strokeStyle = "#111827";
+        context.stroke();
+      }
+      let valueText;
+      if (selectedPoint.pending) {
+        valueText = "Calculating exact value…";
+      } else if (selectedPoint.error) {
+        valueText = "Exact value unavailable";
+      } else if (Number.isFinite(selectedPoint.exactValue)) {
+        valueText = `${meta.label}: ${selectedPoint.exactValue.toPrecision(10)}`;
+      } else {
+        const metrics = bsGreeks(
+          selectedPoint.spot,
+          state.inputs.strike,
+          state.inputs.rate,
+          selectedPoint.dte / 365,
+          state.inputs.vol,
+          state.inputs.type,
+          state.inputs.dividendYield,
+        );
+        valueText = metrics
+          ? `~${meta.label}: ${metrics[data.metric].toPrecision(8)}`
+          : "Value unavailable";
+      }
+      const tooltipPoint = selectedScreenPoint || selectedPoint;
+      const tooltipX = state.selectedPoint ? 8 : clamp(tooltipPoint.x + 12, 8, width - 208);
+      const tooltipY = state.selectedPoint
+        ? (height < 340 ? 8 : height - 62)
+        : clamp(tooltipPoint.y - 58, 8, height - 62);
+      context.fillStyle = "rgba(12, 20, 32, 0.94)";
+      context.fillRect(tooltipX, tooltipY, 200, 54);
+      context.fillStyle = "#fff";
+      context.textAlign = "left";
+      context.fillText(`Spot: ₹${selectedPoint.spot.toPrecision(10)}`, tooltipX + 7, tooltipY + 15);
+      context.fillText(`DTE: ${selectedPoint.dte.toPrecision(10)} days`, tooltipX + 7, tooltipY + 31);
+      context.fillText(valueText, tooltipX + 7, tooltipY + 47);
+    }
+  }
+
+  function scheduleSoftwareSurfaceDraw(state) {
+    if (state.drawFrame) return;
+    state.drawFrame = window.requestAnimationFrame(() => {
+      state.drawFrame = 0;
+      if (softwareSurface === state) drawSoftwareSurface(state);
+    });
+  }
+
+  function renderSoftwareSurface(plot, data, meta, inputs) {
+    if (!softwareSurface || softwareSurface.plot !== plot) {
+      const canvas = document.createElement("canvas");
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", `${meta.label} 3D surface over stock price and time to expiry`);
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("2D canvas rendering is unavailable");
+      plot.replaceChildren(canvas);
+      softwareSurface = {
+        plot, canvas, context, yaw: -0.65, pitch: 0.85, zoom: 1, cursor: null,
+        dragging: null, selectedPoint: null, inputs, drawFrame: 0,
+      };
+      canvas.addEventListener("pointerdown", (event) => {
+        cancelExactSurfacePoint();
+        if (softwareSurface.selectedPoint?.pending) softwareSurface.selectedPoint = null;
+        softwareSurface.dragging = {
+          x: event.clientX,
+          y: event.clientY,
+          startX: event.clientX,
+          startY: event.clientY,
+          moved: false,
+        };
+        softwareSurface.cursor = null;
+        canvas.setPointerCapture(event.pointerId);
+        canvas.style.cursor = "grabbing";
+      });
+      canvas.addEventListener("pointermove", (event) => {
+        const bounds = canvas.getBoundingClientRect();
+        if (softwareSurface.dragging) {
+          const drag = softwareSurface.dragging;
+          const dx = event.clientX - drag.x;
+          const dy = event.clientY - drag.y;
+          if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 4) {
+            drag.moved = true;
+            softwareSurface.selectedPoint = null;
+          }
+          softwareSurface.yaw += dx * 0.01;
+          softwareSurface.pitch = clamp(
+            softwareSurface.pitch + dy * 0.008,
+            0.15,
+            1.15,
+          );
+          drag.x = event.clientX;
+          drag.y = event.clientY;
+        } else {
+          softwareSurface.cursor = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+        }
+        scheduleSoftwareSurfaceDraw(softwareSurface);
+      });
+      const stopDragging = (event) => {
+        const drag = softwareSurface.dragging;
+        softwareSurface.dragging = null;
+        canvas.style.cursor = "grab";
+        if (event.type === "pointerup" && drag && !drag.moved) {
+          const bounds = canvas.getBoundingClientRect();
+          softwareSurface.cursor = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+          const point = locateSurfacePoint(
+            softwareSurface.data,
+            softwareSurface.points,
+            softwareSurface.cursor,
+            softwareSurface.volumeTriangles,
+          );
+          if (point) {
+            void selectExactSurfacePoint(softwareSurface, point);
+          }
+        } else if (drag?.moved) {
+          softwareSurface.cursor = null;
+          setText(
+            "surface-status",
+            `${softwareSurface.meta.label} · ${softwareSurface.inputs.type} · updated from current inputs · ` +
+              "3D · click for exact values, drag to orbit 360°, scroll to zoom (WebGL-free)",
+          );
+        }
+        drawSoftwareSurface(softwareSurface);
+      };
+      canvas.addEventListener("pointerup", stopDragging);
+      canvas.addEventListener("pointercancel", stopDragging);
+      canvas.addEventListener("pointerleave", () => {
+        if (!softwareSurface.dragging) {
+          softwareSurface.cursor = null;
+          drawSoftwareSurface(softwareSurface);
+        }
+      });
+      canvas.addEventListener("wheel", (event) => {
+        event.preventDefault();
+        softwareSurface.zoom = clamp(softwareSurface.zoom * (event.deltaY < 0 ? 1.08 : 0.92), 0.65, 1.8);
+        scheduleSoftwareSurfaceDraw(softwareSurface);
+      }, { passive: false });
+      if (window.ResizeObserver) {
+        softwareSurface.resizeObserver = new window.ResizeObserver(() => drawSoftwareSurface(softwareSurface));
+        softwareSurface.resizeObserver.observe(plot);
+      }
+    }
+    softwareSurface.data = data;
+    softwareSurface.meta = meta;
+    softwareSurface.inputs = inputs;
+    softwareSurface.selectedPoint = null;
+    softwareSurface.canvas.setAttribute("aria-label", `${meta.label} 3D surface over stock price and time to expiry`);
+    drawSoftwareSurface(softwareSurface);
+  }
+
   async function renderSurface(inp) {
     const plot = byId("surface");
     if (!plot) return;
+    cancelExactSurfacePoint();
     const revision = (surfaceRevision += 1);
     if (surfaceRequest) surfaceRequest.abort();
     surfaceRequest = new AbortController();
-    setText("surface-status", "Calculating 1,836 points from current inputs…");
-    if (!window.Plotly) {
+    setText("surface-status", "Calculating high-resolution surface from current inputs…");
+    if (canRenderWebGL() && !window.Plotly) {
       setText("surface-status", "3D plot library unavailable. Check your connection and reload.");
       return;
     }
@@ -579,37 +1474,125 @@
       });
       if (revision !== surfaceRevision) return;
       const meta = GREEK_META[data.metric];
-      await window.Plotly.react(plot, [{
-        type: "surface",
-        x: data.spot,
-        y: data.dte,
-        z: data.z,
-        colorscale: "Viridis",
-        colorbar: { title: { text: meta.sym } },
-        hovertemplate: "Spot: ₹%{x:.2f}<br>DTE: %{y:.0f} days<br>" +
-          `${meta.label}: %{z:.5f}<extra></extra>`,
-        contours: { z: { show: true, usecolormap: true, project: { z: true } } },
-      }], {
-        autosize: true,
-        margin: { l: 0, r: 0, t: 12, b: 0 },
-        paper_bgcolor: "rgba(0,0,0,0)",
-        font: { color: document.body.classList.contains("light") ? "#34445c" : "#c2d0e2" },
-        scene: {
-          xaxis: { title: "Underlying spot (₹)", gridcolor: "#34455d" },
-          yaxis: { title: "Days to expiry", gridcolor: "#34455d" },
-          zaxis: { title: meta.label, gridcolor: "#34455d" },
-          bgcolor: "rgba(0,0,0,0)",
-          camera: { projection: { type: "perspective" } },
-        },
-        uirevision: "greeks-surface",
-      }, {
-        responsive: true,
-        displaylogo: false,
-        scrollZoom: true,
-        modeBarButtonsToRemove: ["lasso3d", "select3d"],
-      });
+      const use3D = canRenderWebGL();
+      if (use3D) {
+        const surfaceValues = data.z.flat();
+        const surfaceMinimum = Math.min(...surfaceValues);
+        const surfaceMaximum = Math.max(...surfaceValues);
+        const colorMaximum = surfaceMaximum > surfaceMinimum ? surfaceMaximum : surfaceMinimum + 1;
+        const axisTicks = (minimum, maximum) => Array.from(
+          { length: 8 },
+          (_, index) => minimum + (maximum - minimum) * index / 7,
+        );
+        await window.Plotly.react(plot, [{
+          type: "surface",
+          x: data.spot,
+          y: data.dte,
+          z: data.z,
+          colorscale: "Viridis",
+          cmin: surfaceMinimum,
+          cmax: colorMaximum,
+          opacity: 1,
+          lighting: { ambient: 0.75, diffuse: 0.85, specular: 0.05, roughness: 0.8 },
+          colorbar: { title: { text: meta.sym } },
+          hovertemplate: "Spot: ₹%{x:.6g}<br>DTE: %{y:.6g} days<br>" +
+            `${meta.label}: %{z:.8g}<extra></extra>`,
+          contours: { z: { show: true, usecolormap: true, project: { z: true } } },
+        }, buildSurfaceVolumeMesh(data, surfaceMinimum, surfaceMaximum), {
+          type: "scatter3d",
+          mode: "lines",
+          x: [],
+          y: [],
+          z: [],
+          line: { color: "#111827", width: 5, dash: "dash" },
+          hoverinfo: "skip",
+          showlegend: false,
+        }, {
+          type: "scatter3d",
+          mode: "lines",
+          x: [],
+          y: [],
+          z: [],
+          line: { color: "#ffffff", width: 2, dash: "dash" },
+          hoverinfo: "skip",
+          showlegend: false,
+        }, {
+          type: "scatter3d",
+          mode: "markers",
+          x: [],
+          y: [],
+          z: [],
+          marker: { size: 5, color: "#ffffff", line: { color: "#172033", width: 1.5 } },
+          hovertemplate: "Spot: ₹%{x:.8g}<br>DTE: %{y:.8g} days<br>" +
+            `${meta.label}: %{z:.10g}<extra></extra>`,
+          showlegend: false,
+        }], {
+          autosize: true,
+          margin: { l: 0, r: 0, t: 12, b: 0 },
+          paper_bgcolor: "rgba(0,0,0,0)",
+          font: { color: !document.body.classList.contains("dark") ? "#34445c" : "#c2d0e2" },
+          scene: {
+            dragmode: "orbit",
+            aspectmode: "manual",
+            aspectratio: { x: 1.1, y: 1, z: 0.75 },
+            xaxis: {
+              title: { text: "X: Spot price (₹)", font: { size: 14 } },
+              tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(Number(data.spot[0]), Number(data.spot[data.spot.length - 1])),
+              tickformat: ".4~g",
+              gridcolor: "#34455d",
+            },
+            yaxis: {
+              title: { text: "Y: Days to expiry", font: { size: 14 } },
+              tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(Number(data.dte[0]), Number(data.dte[data.dte.length - 1])),
+              tickformat: ".4~g",
+              gridcolor: "#34455d",
+            },
+            zaxis: {
+              title: { text: `Z: ${meta.label}`, font: { size: 14 } },
+              tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(surfaceMinimum, surfaceMaximum),
+              tickformat: ".4~g",
+              gridcolor: "#34455d",
+            },
+            bgcolor: "rgba(0,0,0,0)",
+            camera: {
+              eye: { x: 1.5, y: 1.5, z: 1.2 },
+              projection: { type: "perspective" },
+            },
+          },
+          uirevision: "greeks-surface",
+        }, {
+          responsive: true,
+          displaylogo: false,
+          scrollZoom: true,
+          modeBarButtonsToRemove: ["lasso3d", "select3d"],
+        });
+        if (plotlySurfaceElement && plotlySurfaceClickHandler) {
+          plotlySurfaceElement.removeListener("plotly_click", plotlySurfaceClickHandler);
+        }
+        plotlySurfaceElement = plot;
+        plotlySurfaceClickHandler = (event) => {
+          const point = event.points?.[0];
+          if (!point || !Number.isFinite(Number(point.x)) || !Number.isFinite(Number(point.y))) return;
+          void selectExactPlotlyPoint(plot, inp, data.metric, {
+            spot: Number(point.x),
+            dte: Number(point.y),
+          }, data, surfaceMinimum);
+        };
+        plot.on("plotly_click", plotlySurfaceClickHandler);
+      } else {
+        renderSoftwareSurface(plot, data, meta, inp);
+      }
       if (revision === surfaceRevision) {
-        setText("surface-status", `${meta.label} · ${inp.type} · updated from current inputs · drag to rotate, scroll to zoom`);
+        const mode = use3D
+          ? "3D · click for exact values, drag to orbit 360°, scroll to zoom"
+          : "3D · click for exact values, drag to orbit 360°, scroll to zoom (WebGL-free)";
+        setText("surface-status", `${meta.label} · ${inp.type} · updated from current inputs · ${mode}`);
       }
     } catch (err) {
       if (err.name === "AbortError" || revision !== surfaceRevision) return;
@@ -921,7 +1904,9 @@
       theme.innerHTML = light ? "◑ <span>Dark mode</span>" : "◐ <span>Light mode</span>";
       document.querySelectorAll("canvas").forEach((c) => repaint(c));
       const surface = byId("surface");
-      if (surface && window.Plotly) {
+      if (softwareSurface && softwareSurface.plot === surface) {
+        drawSoftwareSurface(softwareSurface);
+      } else if (surface && window.Plotly) {
         const color = light ? "#34445c" : "#c2d0e2";
         const gridColor = light ? "#c6d1df" : "#34455d";
         window.Plotly.relayout(surface, {

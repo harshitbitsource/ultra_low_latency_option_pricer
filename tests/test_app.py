@@ -94,11 +94,37 @@ class TestDashboardHelpers(unittest.TestCase):
                     surface = build_greeks_surface(
                         spot, strike, rate, maturity, vol, option_type, metric, dividend_yield
                     )
-                    self.assertEqual(len(surface["spot"]), 51)
-                    self.assertEqual(len(surface["dte"]), 36)
-                    self.assertEqual(len(surface["z"]), 36)
-                    self.assertTrue(all(len(row) == 51 for row in surface["z"]))
-                    self.assertAlmostEqual(surface["z"][-1][25], analytic[metric], places=5)
+                    self.assertEqual(len(surface["spot"]), 101)
+                    self.assertEqual(len(surface["dte"]), 73)
+                    self.assertEqual(len(surface["z"]), 73)
+                    self.assertTrue(all(len(row) == 101 for row in surface["z"]))
+                    self.assertAlmostEqual(surface["z"][-1][50], analytic[metric], places=5)
+
+    def test_dense_surface_matches_scalar_pricing_across_grid(self):
+        spot, strike, rate, maturity, vol, dividend_yield = 100.0, 100.0, 0.05, 1.0, 0.2, 0.03
+        for option_type in ("call", "put"):
+            for metric in ("price", "delta", "gamma", "vega", "theta", "rho"):
+                with self.subTest(option_type=option_type, metric=metric):
+                    surface = build_greeks_surface(
+                        spot, strike, rate, maturity, vol, option_type, metric, dividend_yield
+                    )
+                    self.assertAlmostEqual(surface["dte"][0], 1.0, places=12)
+                    self.assertAlmostEqual(surface["dte"][-1], maturity * 365, places=10)
+                    self.assertTrue(all(
+                        earlier < later
+                        for earlier, later in zip(surface["dte"], surface["dte"][1:])
+                    ))
+                    for row, column in ((0, 0), (0, 50), (20, 50), (36, 50), (72, 50), (72, 100)):
+                        expected = black_scholes_price_and_greeks(
+                            surface["spot"][column],
+                            strike,
+                            rate,
+                            surface["dte"][row] / 365,
+                            vol,
+                            option_type,
+                            dividend_yield,
+                        )[metric]
+                        self.assertAlmostEqual(surface["z"][row][column], expected, places=10)
 
     def test_greek_surface_api_validates_inputs_and_returns_requested_metric(self):
         payload = GreeksSurfaceRequest(

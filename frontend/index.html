@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Option Pricer</title>
-  <link rel="stylesheet" href="styles.css?v=7">
-  <link rel="stylesheet" href="charts.css?v=3">
+  <link rel="stylesheet" href="styles.css?v=8">
+  <link rel="stylesheet" href="charts.css?v=4">
 </head>
 <body>
 <div class="app-shell">
@@ -135,9 +135,9 @@
         <p class="chart-foot" id="greek-chart-caption">How Delta changes as the stock price changes</p>
       </article>
       <article class="card surface-card">
-        <div class="card-head"><div><h2 id="surface-title">Delta surface</h2><p class="muted">Stock price × time remaining</p></div><span class="scale">Low <i></i> High</span></div>
+        <div class="card-head"><div><h2 id="surface-title">Delta surface</h2><p class="muted">Stock price × time remaining · color shows value</p></div></div>
         <div id="surface-status" class="surface-status" role="status" aria-live="polite">Waiting for option details…</div>
-        <div id="surface" class="surface-plot" role="img" aria-label="3D risk measure surface"></div>
+        <div id="surface" class="surface-plot" role="img" aria-label="Risk measure surface chart"></div>
       </article>
     </section>
 
@@ -165,6 +165,6 @@
   </main>
 </div>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" crossorigin="anonymous"></script>
-<script src="app.js?v=18"></script>
+<script src="app.js?v=41"></script>
 </body>
 </html>

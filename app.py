@@ -1064,11 +1064,14 @@ def simulate_option_curve(
 
 
 def _normal_cdf_array(values: np.ndarray) -> np.ndarray:
-    absolute = np.abs(values)
-    t = 1.0 / (1.0 + 0.2316419 * absolute)
-    polynomial = (((((1.330274429 * t - 1.821255978) * t + 1.781477937) * t - 0.356563782) * t + 0.319381530) * t)
-    positive_cdf = 1.0 - np.exp(-0.5 * absolute * absolute) * polynomial / math.sqrt(2 * math.pi)
-    return np.where(values >= 0, positive_cdf, 1.0 - positive_cdf)
+    return np.fromiter(
+        (
+            0.5 * (1.0 + math.erf(float(value) / math.sqrt(2.0)))
+            for value in values.flat
+        ),
+        dtype=np.float64,
+        count=values.size,
+    ).reshape(values.shape)
 
 
 def build_greeks_surface(
@@ -1091,8 +1094,10 @@ def build_greeks_surface(
     ):
         raise ValueError("Invalid inputs for Greek surface")
 
-    spots = np.linspace(spot * 0.5, spot * 1.5, 51)
-    dte = np.linspace(max(1.0, maturity * 365 / 36), maturity * 365, 36)
+    spots = np.linspace(spot * 0.5, spot * 1.5, 101)
+    expiry_days = maturity * 365
+    first_dte = min(1.0, expiry_days / 72)
+    dte = np.geomspace(first_dte, expiry_days, 73)
     spot_grid, dte_grid = np.meshgrid(spots, dte)
     time_grid = dte_grid / 365
     sqrt_time = np.sqrt(time_grid)
