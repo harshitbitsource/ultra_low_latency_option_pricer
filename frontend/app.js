@@ -1219,24 +1219,32 @@
       base[0],
       base[1],
       baseCenter,
-      Array.from({ length: 5 }, (_, index) =>
-        Number(data.spot[Math.round(index * (columns - 1) / 4)])),
+      Array.from({ length: 8 }, (_, index) =>
+        Number(data.spot[Math.round(index * (columns - 1) / 7)])),
       (value) => value.toFixed(0),
     );
     drawAxisTicks(
       base[0],
       base[3],
       baseCenter,
-      Array.from({ length: 5 }, (_, index) => dteMin + index * dteRange / 4),
+      Array.from({ length: 8 }, (_, index) => dteMin + index * dteRange / 7),
       (value) => value.toFixed(0),
     );
     const projectedZAxisLength = Math.hypot(
       zAxisEnd.x - zAxisStart.x,
       zAxisEnd.y - zAxisStart.y,
     );
-    const zTickFractions = valueRange === 0
-      ? [0]
-      : (projectedZAxisLength < 42 ? [0, 1] : [0, 0.5, 1]);
+    const zTickCount = valueRange === 0
+      ? 1
+      : projectedZAxisLength < 70
+        ? 4
+        : projectedZAxisLength < 110
+          ? 6
+          : 8;
+    const zTickFractions = Array.from(
+      { length: zTickCount },
+      (_, index) => zTickCount === 1 ? 0 : index / (zTickCount - 1),
+    );
     for (const fraction of zTickFractions) {
       const zValue = minValue + fraction * valueRange;
       const zPoint = project(zAxisSpot, zAxisDte, zValue);
@@ -1472,6 +1480,10 @@
         const surfaceMinimum = Math.min(...surfaceValues);
         const surfaceMaximum = Math.max(...surfaceValues);
         const colorMaximum = surfaceMaximum > surfaceMinimum ? surfaceMaximum : surfaceMinimum + 1;
+        const axisTicks = (minimum, maximum) => Array.from(
+          { length: 8 },
+          (_, index) => minimum + (maximum - minimum) * index / 7,
+        );
         await window.Plotly.react(plot, [{
           type: "surface",
           x: data.spot,
@@ -1526,16 +1538,25 @@
             xaxis: {
               title: { text: "X: Spot price (₹)", font: { size: 14 } },
               tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(Number(data.spot[0]), Number(data.spot[data.spot.length - 1])),
+              tickformat: ".4~g",
               gridcolor: "#34455d",
             },
             yaxis: {
               title: { text: "Y: Days to expiry", font: { size: 14 } },
               tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(Number(data.dte[0]), Number(data.dte[data.dte.length - 1])),
+              tickformat: ".4~g",
               gridcolor: "#34455d",
             },
             zaxis: {
               title: { text: `Z: ${meta.label}`, font: { size: 14 } },
               tickfont: { size: 12 },
+              tickmode: "array",
+              tickvals: axisTicks(surfaceMinimum, surfaceMaximum),
+              tickformat: ".4~g",
               gridcolor: "#34455d",
             },
             bgcolor: "rgba(0,0,0,0)",
